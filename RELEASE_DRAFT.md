@@ -3,8 +3,9 @@
 私有审阅稿，不是正式公开发行，也不是上游官方版本。
 
 ## 下载内容
-- `PS4 Mac Edition 0.1.2 Review.dmg`：通用默认目录、仅稳定核心的审核安装包。
-- `PS4-Mac-Edition-source-v0.1.2-review.1.tar.gz`：对应稳定核心、启动器及已初始化源码依赖的快照。
+- `PS4-Mac-Edition-0.1.2-Review.dmg`：通用默认目录、仅稳定核心的审核安装包。
+- `PS4-Mac-Edition-source-v0.1.2-review.1.tar.gz.part001` 至 `.part011`：完整稳定核心、启动器及已初始化源码依赖快照的 11 个分卷；须全部下载后合并。
+- 合并方法见仓库 `docs/SOURCE_DOWNLOAD.md`。只安装应用无需下载源码分卷。
 - `SOURCE-MANIFEST.json`：源码文件 SHA-256 清单。
 - `BUILD-MANIFEST.json`：运行组件及版本清单。
 - `SHA256SUMS.txt`：附件校验值。
