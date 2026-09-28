@@ -1,0 +1,12 @@
+vendor/
+build/
+artifacts/
+evidence/
+.toolchain/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+*.app/
+*.dmg
+*.tar.gz

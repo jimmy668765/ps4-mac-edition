@@ -1,0 +1,14 @@
+{
+  "scope": "private review only",
+  "public_release_ready": false,
+  "new_repack_cli_smoke_passed": 6,
+  "python_tooling_policy_tests_passed": 15,
+  "fresh_repack_gameplay_accepted": false,
+  "personal_data_root_override": false,
+  "embedded_builder_paths_present": true,
+  "core_variant": "stable",
+  "candidate_core_shipped": false,
+  "complete_dependency_license_source_closure": false,
+  "new_screenshots_available": false,
+  "current_accepted_installation_modified": false
+}

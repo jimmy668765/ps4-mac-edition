@@ -1,0 +1,1389 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5ca8c30..46fa006 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -488,6 +488,18 @@ if (UNIX AND NOT APPLE)
+ endif()
+ 
+ # Install rules
++option(PS4_MAC_EDITION "Build isolated, bundled Mac edition" OFF)
++if(PS4_MAC_EDITION)
++    if(NOT APPLE)
++        message(FATAL_ERROR "PS4_MAC_EDITION currently requires macOS")
++    endif()
++    target_compile_definitions(shadPS4QtLauncher PRIVATE PS4_MAC_EDITION=1)
++    target_sources(shadPS4QtLauncher PRIVATE
++        src/mac_edition/profile.cpp
++        src/mac_edition/managed_import.cpp
++        src/mac_edition/import_dialog.cpp)
++endif()
++
+ install(TARGETS shadPS4QtLauncher BUNDLE DESTINATION .)
+ 
+ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+diff --git a/src/common/path_util.cpp b/src/common/path_util.cpp
+index 59e39b7..b3480e3 100644
+--- a/src/common/path_util.cpp
++++ b/src/common/path_util.cpp
+@@ -27,6 +27,9 @@
+ #endif
+ 
+ #include <QString>
++#ifdef PS4_MAC_EDITION
++#include "mac_edition/profile.h"
++#endif
+ 
+ namespace Common::FS {
+ 
+@@ -82,7 +85,15 @@ static std::optional<std::filesystem::path> GetBundleParentDirectory() {
+ }
+ #endif
+ 
+-static auto UserPaths = [] {
++static auto& UserPaths() {
++    // Global settings destructors save through this table during process shutdown.
++    // Keep the bounded path registry alive until the OS reclaims the process.
++    static auto* const paths = [] {
++#ifdef PS4_MAC_EDITION
++    const auto root = MacEdition::DataRoot();
++    auto user_dir = root / "user";
++    auto launcher_dir = root / "launcher";
++#else
+ #if defined(__APPLE__)
+     // Set the current path to the directory containing the app bundle.
+     if (const auto bundle_dir = GetBundleParentDirectory()) {
+@@ -135,6 +146,7 @@ static auto UserPaths = [] {
+ #endif
+     }
+ 
++#endif // PS4_MAC_EDITION
+     std::unordered_map<PathType, fs::path> paths;
+ 
+     const auto create_path = [&](PathType shad_path, const fs::path& new_path) {
+@@ -190,8 +202,10 @@ static auto UserPaths = [] {
+         notice_file.close();
+     }
+ 
+-    return paths;
+-}();
++    return new std::unordered_map<PathType, fs::path>(std::move(paths));
++    }();
++    return *paths;
++}
+ 
+ bool ValidatePath(const fs::path& path) {
+     if (path.empty()) {
+@@ -220,7 +234,7 @@ std::string PathToUTF8String(const std::filesystem::path& path) {
+ }
+ 
+ const fs::path& GetUserPath(PathType shad_path) {
+-    return UserPaths.at(shad_path);
++    return UserPaths().at(shad_path);
+ }
+ 
+ std::string GetUserPathString(PathType shad_path) {
+@@ -234,7 +248,7 @@ void SetUserPath(PathType shad_path, const fs::path& new_path) {
+         return;
+     }
+ 
+-    UserPaths.insert_or_assign(shad_path, new_path);
++    UserPaths().insert_or_assign(shad_path, new_path);
+ }
+ 
+ std::optional<fs::path> FindGameByID(const fs::path& dir, const std::string& game_id,
+diff --git a/src/ipc/ipc_client.cpp b/src/ipc/ipc_client.cpp
+index eb5a143..c3552fb 100644
+--- a/src/ipc/ipc_client.cpp
++++ b/src/ipc/ipc_client.cpp
+@@ -7,6 +7,10 @@
+ #include <QMessageBox>
+ #include <QProcessEnvironment>
+ #include <QRegularExpression>
++#include <QPointer>
++#ifdef PS4_MAC_EDITION
++#include "mac_edition/profile.h"
++#endif
+ 
+ #include "common/logging/log.h"
+ #include "ipc_client.h"
+@@ -16,32 +20,74 @@ IpcClient::IpcClient(QObject* parent, bool log_to_terminal)
+ 
+ void IpcClient::startEmulator(const QFileInfo& exe, const QStringList& args, const QString& workDir,
+                               bool disable_ipc) {
++    if (process && process->state() != QProcess::NotRunning) {
++        emit LaunchFailed(tr("A core is already running. Close it before starting another."));
++        return;
++    }
+     if (process) {
+         process->disconnect();
+         process->deleteLater();
+-        process = nullptr;
+     }
+     process = new QProcess(this);
++    buffer.clear();
++    stderrTail.clear();
++    failureReported = false;
++    parsingState = ParsingState::normal;
++    argsCounter = 0;
++    for (auto& [name, supported] : supportedCapabilities) supported = false;
++    handshakeTimer = new QTimer(process);
++    handshakeTimer->setSingleShot(true);
++    handshakeTimer->setInterval(30000);
+ 
+     connect(process, &QProcess::readyReadStandardError, this, [this] { onStderr(); });
+     connect(process, &QProcess::readyReadStandardOutput, this, [this] { onStdout(); });
+-    connect(process, &QProcess::finished, this, [this] { onProcessClosed(); });
+-
+-    process->setProcessChannelMode(QProcess::SeparateChannels);
+-
+-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
++    connect(process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
++        if (error != QProcess::FailedToStart || !process) return;
++        const QString message = tr("The emulator could not start: %1").arg(process->errorString());
++        onProcessClosed();
++        emit LaunchFailed(message);
++    });
++    connect(process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
++        QString error;
++        if (!failureReported && (code != 0 || status == QProcess::CrashExit)) {
++#ifdef PS4_MAC_EDITION
++            error = MacEdition::FailureMessage(code, stderrTail);
++#else
++            error = tr("The emulator exited unexpectedly (code %1). Check the local log.").arg(code);
++#endif
++        }
++        onProcessClosed();
++        if (!error.isEmpty()) emit LaunchFailed(error);
++    });
++    connect(handshakeTimer, &QTimer::timeout, this, [this] {
++        if (!process || process->state() == QProcess::NotRunning) return;
++        failureReported = true;
++        pendingRestart = false;
++        QPointer<QProcess> child = process;
++        child->terminate();
++        QTimer::singleShot(5000, child, [child] {
++            if (child && child->state() != QProcess::NotRunning) child->kill();
++        });
++        emit LaunchFailed(tr("The core did not complete its startup handshake within 30 seconds. "
++                             "It has been asked to stop. Try the bundled stable core."));
++    });
+     if (!disable_ipc) {
+-        env.insert("SHADPS4_ENABLE_IPC", "true");
++        connect(process, &QProcess::started, handshakeTimer, qOverload<>(&QTimer::start));
+     }
++    process->setProcessChannelMode(QProcess::SeparateChannels);
++    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
++    env.remove("SHADPS4_ENABLE_IPC");
++#ifdef PS4_MAC_EDITION
++    MacEdition::ConfigureEnvironment(env, exe.absoluteFilePath(), args);
++#endif
++    if (!disable_ipc) env.insert("SHADPS4_ENABLE_IPC", "true");
+     process->setProcessEnvironment(env);
+-
++#ifdef PS4_MAC_EDITION
++    process->setWorkingDirectory(QString::fromStdString(MacEdition::DataRoot().string()));
++#else
+     process->setWorkingDirectory(workDir.isEmpty() ? exe.absolutePath() : workDir);
++#endif
+     process->start(exe.absoluteFilePath(), args, QIODevice::ReadWrite);
+-
+-    if (process->error() == QProcess::FailedToStart) {
+-        QMessageBox::critical(nullptr, "shadPS4",
+-                              QString(tr("Could not find the emulator executable")));
+-    }
+ }
+ 
+ void IpcClient::startGame() {
+@@ -178,7 +224,11 @@ void IpcClient::cancelRemoveDimensionFigure(uint8_t index) {
+ }
+ 
+ void IpcClient::onStderr() {
+-    buffer.append(process->readAllStandardError());
++    if (!process) return;
++    const QByteArray data = process->readAllStandardError();
++    stderrTail = (stderrTail + data).right(8192);
++    buffer.append(data);
++    if (buffer.size() > 1024 * 1024) buffer = buffer.right(1024 * 1024);
+     int idx;
+     while ((idx = buffer.indexOf('\n')) != -1) {
+         QByteArray line = buffer.left(idx);
+@@ -203,6 +253,7 @@ void IpcClient::onStderr() {
+             supportedCapabilities["emu_control"] = true;
+             LOG_INFO(IPC, "Feature detected: 'emu_control'");
+         } else if (s == "#IPC_END") {
++            if (handshakeTimer) handshakeTimer->stop();
+             for (const auto& [capability, supported] : supportedCapabilities) {
+                 if (not supported) {
+                     LOG_WARNING(IPC,
+@@ -212,14 +263,17 @@ void IpcClient::onStderr() {
+             }
+             LOG_INFO(IPC, "Start emu");
+             writeLine("RUN");
+-            startGameFunc();
++            if (startGameFunc) startGameFunc();
+         } else if (s == "RESTART") {
+             parsingState = ParsingState::args_counter;
+         }
+ 
+         else if (parsingState == ParsingState::args_counter) {
+-            argsCounter = s.toInt();
+-            parsingState = ParsingState::args;
++            bool valid = false;
++            argsCounter = s.toInt(&valid);
++            parsedArgs.clear();
++            parsingState = valid && argsCounter > 0 && argsCounter <= 256
++                               ? ParsingState::args : ParsingState::normal;
+         }
+ 
+         else if (parsingState == ParsingState::args) {
+@@ -234,6 +288,7 @@ void IpcClient::onStderr() {
+ }
+ 
+ void IpcClient::onStdout() {
++    if (!process) return;
+     QColor color;
+     QByteArray data = process->readAllStandardOutput();
+     QString dataString = QString::fromUtf8(data);
+@@ -273,7 +328,9 @@ void IpcClient::onStdout() {
+ }
+ 
+ void IpcClient::onProcessClosed() {
+-    gameClosedFunc();
++    if (handshakeTimer) handshakeTimer->stop();
++    handshakeTimer = nullptr;
++    if (gameClosedFunc) gameClosedFunc();
+     if (process) {
+         process->disconnect();
+         process->deleteLater();
+@@ -281,7 +338,7 @@ void IpcClient::onProcessClosed() {
+     }
+     if (pendingRestart) {
+         pendingRestart = false;
+-        restartEmulatorFunc();
++        if (restartEmulatorFunc) restartEmulatorFunc();
+     }
+ }
+ 
+diff --git a/src/ipc/ipc_client.h b/src/ipc/ipc_client.h
+index e4729ab..0e74ddb 100644
+--- a/src/ipc/ipc_client.h
++++ b/src/ipc/ipc_client.h
+@@ -8,6 +8,7 @@
+ #include <QColor>
+ #include <QFileInfo>
+ #include <QProcess>
++#include <QTimer>
+ 
+ #include "common/memory_patcher.h"
+ 
+@@ -16,6 +17,7 @@ class IpcClient : public QObject {
+ 
+ signals:
+     void LogEntrySent(QString entry, QColor textColor);
++    void LaunchFailed(QString message);
+ 
+ public:
+     explicit IpcClient(QObject* parent = nullptr, bool log_to_terminal = false);
+@@ -68,8 +70,11 @@ private:
+     QProcess* process = nullptr;
+     QByteArray buffer;
+     bool pendingRestart = false;
++    bool failureReported = false;
++    QTimer* handshakeTimer = nullptr;
++    QByteArray stderrTail;
+ 
+-    ParsingState parsingState;
+-    int argsCounter;
++    ParsingState parsingState = ParsingState::normal;
++    int argsCounter = 0;
+     bool m_log_to_terminal;
+ };
+diff --git a/src/main.cpp b/src/main.cpp
+index 38958cd..8d23d10 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -13,6 +13,11 @@
+ #include "core/user_settings.h"
+ #include "qt_gui/game_install_dialog.h"
+ #include "qt_gui/main_window.h"
++#ifdef PS4_MAC_EDITION
++#include <QLockFile>
++#include <QMessageBox>
++#include "mac_edition/profile.h"
++#endif
+ #ifdef _WIN32
+ #include <windows.h>
+ #endif
+@@ -21,7 +26,7 @@
+ void customMessageHandler(QtMsgType, const QMessageLogContext&, const QString&) {}
+ 
+ void StopProgram() {
+-    exit(0);
++    QCoreApplication::quit();
+ }
+ 
+ int main(int argc, char* argv[]) {
+@@ -29,10 +34,24 @@ int main(int argc, char* argv[]) {
+     SetConsoleOutputCP(CP_UTF8);
+ #endif
+ 
+-    // Start default log
+-    Common::Log::Setup("shadPS4Launcher.log");
+-
+     QApplication a(argc, argv);
++#ifdef PS4_MAC_EDITION
++    try {
++        MacEdition::PrepareDirectories();
++    } catch (const std::exception& error) {
++        QMessageBox::critical(nullptr, QStringLiteral("PS4 Mac Edition"),
++            QStringLiteral("无法创建独立的数据目录，请检查可用空间和文件权限。\n%1").arg(error.what()));
++        return 1;
++    }
++    QLockFile instanceLock(QString::fromStdString((MacEdition::DataRoot() / "launcher.lock").string()));
++    if (!instanceLock.tryLock(0)) {
++        QMessageBox::information(nullptr, QStringLiteral("PS4 Mac Edition"),
++            QStringLiteral("应用已经打开。请使用现有窗口，避免两个实例同时写入存档。"));
++        return 1;
++    }
++#endif
++    // Start default log after Qt is ready to report data-directory failures.
++    Common::Log::Setup("shadPS4Launcher.log");
+ 
+     QApplication::setDesktopFileName("net.shadps4.qtlauncher");
+ 
+@@ -44,6 +63,9 @@ int main(int argc, char* argv[]) {
+     emu_settings->Load();
+     EmulatorSettingsImpl::SetInstance(emu_settings);
+     UserSettings.Load();
++#ifdef PS4_MAC_EDITION
++    MacEdition::ConfigureDefaults();
++#endif
+ 
+     Common::Log::Shutdown();
+     // Start configured log
+diff --git a/src/qt_gui/game_info.cpp b/src/qt_gui/game_info.cpp
+index fdee3fb..f862efa 100644
+--- a/src/qt_gui/game_info.cpp
++++ b/src/qt_gui/game_info.cpp
+@@ -28,6 +28,11 @@ void ScanDirectoryRecursively(const QString& dir, QStringList& filePaths, int cu
+     }
+ 
+     QDir directory(dir);
++    if (QFileInfo(directory.filePath("eboot.bin")).isFile() &&
++        QFileInfo(directory.filePath("sce_sys/param.sfo")).isFile()) {
++        filePaths.append(directory.absolutePath());
++        return;
++    }
+ 
+ #if WIN32
+     QFileInfo dirInfo(dir);
+@@ -66,7 +71,7 @@ void ScanDirectoryRecursively(const QString& dir, QStringList& filePaths, int cu
+     }
+ #endif
+ 
+-    QFileInfoList entries = directory.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
++    QFileInfoList entries = directory.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+ 
+     for (const auto& entry : entries) {
+         if (entry.fileName().endsWith("-UPDATE") || entry.fileName().endsWith("-patch")) {
+@@ -113,6 +118,7 @@ void GameInfoClass::GetGameInfo(QWidget* parent) {
+         ScanDirectoryRecursively(installDir, filePaths, 0);
+     }
+ 
++    filePaths.removeDuplicates();
+     m_games = QtConcurrent::mapped(filePaths, [&](const QString& path) {
+                   return readGameInfo(Common::FS::PathFromQString(path));
+               }).results();
+diff --git a/src/qt_gui/gui_settings.h b/src/qt_gui/gui_settings.h
+index 66e2905..be07efb 100644
+--- a/src/qt_gui/gui_settings.h
++++ b/src/qt_gui/gui_settings.h
+@@ -21,7 +21,11 @@ const gui_value gen_checkForUpdates = gui_value(general_settings, "checkForUpdat
+ const gui_value gen_showChangeLog = gui_value(general_settings, "showChangeLog", false);
+ const gui_value gen_recentFiles =
+     gui_value(main_window, "recentFiles", QVariant::fromValue(QList<QString>()));
++#ifdef PS4_MAC_EDITION
++const gui_value gen_guiLanguage = gui_value(general_settings, "guiLanguage", "zh_CN");
++#else
+ const gui_value gen_guiLanguage = gui_value(general_settings, "guiLanguage", "en_US");
++#endif
+ const gui_value gen_elfDirs =
+     gui_value(main_window, "elfDirs", QVariant::fromValue(QList<QString>()));
+ const gui_value gen_theme = gui_value(general_settings, "theme", 0);
+@@ -33,7 +37,11 @@ const gui_value gen_homeTab = gui_value(general_settings, "homeTab", "General");
+ // main window settings
+ const gui_value mw_geometry = gui_value(main_window, "geometry", QByteArray());
+ const gui_value mw_showLabelsUnderIcons = gui_value(main_window, "showLabelsUnderIcons", true);
++#ifdef PS4_MAC_EDITION
++const gui_value mw_showLog = gui_value(main_window, "showLog", false);
++#else
+ const gui_value mw_showLog = gui_value(main_window, "showLog", true);
++#endif
+ const gui_value mw_dockWidgetSizes =
+     gui_value(main_window, "dockWidgetSizes", QVariant::fromValue(QList<int>()));
+ 
+diff --git a/src/qt_gui/main_window.cpp b/src/qt_gui/main_window.cpp
+index e8cec95..a30bf70 100644
+--- a/src/qt_gui/main_window.cpp
++++ b/src/qt_gui/main_window.cpp
+@@ -1,11 +1,18 @@
+ // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <iostream>
+ #include <QDockWidget>
+ #include <QKeyEvent>
+ #include <QPlainTextEdit>
+ #include <QProgressDialog>
+ #include <QStatusBar>
++#include <QCloseEvent>
++#ifdef PS4_MAC_EDITION
++#include "mac_edition/profile.h"
++#include "mac_edition/import_dialog.h"
++#include <QScopedValueRollback>
++#endif
+ 
+ #include "about_dialog.h"
+ #include "cheats_patches.h"
+@@ -37,6 +44,13 @@ MainWindow::MainWindow(QWidget* parent, bool log_to_terminal)
+     : QMainWindow(parent), ui(new Ui::MainWindow),
+       m_ipc_client(std::make_shared<IpcClient>(nullptr, log_to_terminal)) {
+     ui->setupUi(this);
++#ifdef PS4_MAC_EDITION
++    ui->playButton->setAccessibleName(QStringLiteral("开始游戏"));
++    ui->pauseButton->setAccessibleName(QStringLiteral("暂停或继续游戏"));
++    ui->stopButton->setAccessibleName(QStringLiteral("停止游戏"));
++    ui->settingsButton->setAccessibleName(QStringLiteral("设置"));
++    ui->versionComboBox->setAccessibleName(QStringLiteral("选择模拟器核心"));
++#endif
+     installEventFilter(this);
+     setAttribute(Qt::WA_DeleteOnClose);
+     m_gui_settings = std::make_shared<gui_settings>();
+@@ -46,6 +60,15 @@ MainWindow::MainWindow(QWidget* parent, bool log_to_terminal)
+     m_ipc_client->gameClosedFunc = [this]() { onGameClosed(); };
+     m_ipc_client->restartEmulatorFunc = [this]() { RestartEmulator(); };
+     m_ipc_client->startGameFunc = [this]() { RunGame(); };
++    connect(m_ipc_client.get(), &IpcClient::LaunchFailed, this,
++            [this, log_to_terminal](const QString& message) {
++        if (log_to_terminal) {
++            std::cerr << message.toStdString() << std::endl;
++            QCoreApplication::exit(1);
++        } else {
++            QMessageBox::warning(this, tr("启动遇到问题"), message);
++        }
++    });
+ }
+ 
+ MainWindow::~MainWindow() {
+@@ -87,7 +110,11 @@ bool MainWindow::Init() {
+         window_title = fmt::format("shadPS4QtLauncher v{} {}/{} {}", Common::g_scm_app_version,
+                                    remote_host, Common::g_scm_branch, Common::g_scm_desc);
+     }
++#ifdef PS4_MAC_EDITION
++    setWindowTitle(QStringLiteral("PS4 Mac Edition · 本地测试版 0.1.2"));
++#else
+     setWindowTitle(QString::fromStdString(window_title));
++#endif
+     this->show();
+     // load game list
+     LoadGameLists();
+@@ -111,6 +138,9 @@ bool MainWindow::Init() {
+     int numGames = m_game_info->m_games.size();
+     QString statusMessage = tr("Games: ") + QString::number(numGames) + " (" +
+                             QString::number(duration.count()) + "ms)";
++#ifdef PS4_MAC_EDITION
++    statusMessage = QStringLiteral("%1 款游戏 · 导入文件夹后双击游玩 · 稳定核心已内置 · 仅已列明样本通过验证").arg(numGames);
++#endif
+     statusBar->showMessage(statusMessage);
+ 
+     return true;
+@@ -235,7 +265,28 @@ void MainWindow::AddUiWidgets() {
+ 
+     bool showLabels = ui->toggleLabelsAct->isChecked();
+     ui->toolBar->clear();
+-
++#ifdef PS4_MAC_EDITION
++    if (!editionImport) {
++        editionImport = new QAction(QStringLiteral("导入游戏文件夹"), this);
++        editionImport->setToolTip(QStringLiteral("复制到独立游戏库，逐文件校验后入库；保留原件，不覆盖同编号游戏"));
++        connect(editionImport, &QAction::triggered, this, [this] { ImportGameDirectory(); });
++        editionHelp = new QAction(QStringLiteral("使用说明"), this);
++        connect(editionHelp, &QAction::triggered, this, [this] {
++            QMessageBox::information(this, QStringLiteral("开始游玩"), QStringLiteral(
++                "1. 导入完整游戏文件夹：复制到独立游戏库，校验后入库，原件保留。\n"
++                "2. 保持“内置稳定核心”，双击游戏开始游玩。\n"
++                "3. 怒之羁绊默认键位：WASD 移动、N 跳跃/确认、V 攻击、Return 暂停。\n\n"
++                "其他游戏、版本和芯片尚未验证；不提供游戏下载或 PKG 解密。\n"
++                "导入支持取消；同一 CUSA 编号不覆盖已有副本。完成前不要修改原目录。\n"
++                "关闭应用前请先正常退出游戏。核心切换不会删除存档。\n\n"
++                "独立数据目录：%1\n基于 shadPS4 / QtLauncher，非官方发行版。")
++                .arg(QString::fromStdString(MacEdition::DataRoot().string())));
++        });
++    }
++    ui->toolBar->addAction(editionImport);
++    ui->toolBar->addAction(editionHelp);
++    ui->toolBar->addSeparator();
++#endif
+     ui->toolBar->addWidget(createSpacer(this));
+     ui->toolBar->addWidget(createButtonWithLabel(ui->playButton, tr("Play"), showLabels));
+     ui->toolBar->addWidget(createButtonWithLabel(ui->pauseButton, tr("Pause"), showLabels));
+@@ -1291,6 +1342,71 @@ void MainWindow::SetUiIcons(bool isWhite) {
+     ui->addElfFolderAct->setIcon(RecolorIcon(ui->addElfFolderAct->icon(), isWhite));
+ }
+ 
++#ifdef PS4_MAC_EDITION
++void MainWindow::ImportGameDirectory(QString directory) {
++    if (editionImportRunning || EmulatorState::GetInstance()->IsGameRunning()) {
++        QMessageBox::information(this, QStringLiteral("暂不能导入"),
++            QStringLiteral("请先完成当前导入，或正常退出正在运行的游戏，再导入新游戏。"));
++        return;
++    }
++    if (directory.isEmpty()) {
++        directory = QFileDialog::getExistingDirectory(this, QStringLiteral("选择已解包的游戏文件夹"), QDir::homePath());
++    }
++    if (directory.isEmpty()) return;
++    QMessageBox confirm(QMessageBox::Question, QStringLiteral("复制到游戏库"),
++        QStringLiteral("将所选游戏复制到应用的独立游戏库：\n%1\n\n原文件不会移动或删除；同编号游戏不会被覆盖。复制后还会逐文件校验，请勿在导入期间修改源文件。")
++            .arg(QString::fromStdString((MacEdition::DataRoot() / "Games").string())),
++        QMessageBox::Yes | QMessageBox::Cancel, this);
++    confirm.setTextFormat(Qt::PlainText);
++    confirm.setDefaultButton(QMessageBox::Yes);
++    if (confirm.exec() != QMessageBox::Yes) return;
++    QScopedValueRollback<bool> busy(editionImportRunning, true);
++    MacEdition::ImportDialog dialog({directory, QString::fromStdString(MacEdition::DataRoot().string()), {}}, this);
++    dialog.exec();
++    const auto result = dialog.result();
++    if (!result.success) {
++        if (result.cancelled) {
++            if (statusBar) statusBar->showMessage(result.error, 10000);
++        } else QMessageBox::warning(this, QStringLiteral("游戏未导入"), result.error);
++        return;
++    }
++    if (!result.error.isEmpty())
++        QMessageBox::warning(this, QStringLiteral("游戏已入库，清理待完成"), result.error);
++    // Replace only an exact legacy registration; do not unregister a parent containing other games.
++    const auto source = QFileInfo(directory).canonicalFilePath();
++    for (const auto& registered : EmulatorSettings.GetGameInstallDirs()) {
++        if (QFileInfo(QString::fromStdString(registered.string())).canonicalFilePath() == source)
++            EmulatorSettings.RemoveGameInstallDir(registered);
++    }
++    const auto library = MacEdition::DataRoot() / "Games";
++    EmulatorSettings.RemoveGameInstallDir(library);
++    EmulatorSettings.AddGameInstallDir(library);
++    if (!EmulatorSettings.Save()) {
++        QMessageBox::warning(this, QStringLiteral("副本已入库，配置未保存"),
++            QStringLiteral("游戏已复制并校验，位于：\n%1\n但游戏库配置未能保存，请检查数据目录权限。没有删除原件。")
++                .arg(result.destination));
++    }
++    LoadGameLists();
++    if (statusBar) statusBar->showMessage(QStringLiteral("已复制并校验 %1 个文件。使用库内副本，原件仍保留。").arg(result.files), 20000);
++}
++
++void MainWindow::closeEvent(QCloseEvent* event) {
++    if (editionImportRunning) {
++        event->ignore();
++        QMessageBox::information(this, QStringLiteral("正在导入游戏"),
++            QStringLiteral("请先在导入窗口取消并等待清理完成，再关闭应用。"));
++        return;
++    }
++    if (EmulatorState::GetInstance()->IsGameRunning()) {
++        event->ignore();
++        QMessageBox::information(this, QStringLiteral("游戏仍在运行"),
++            QStringLiteral("请先正常退出游戏，再关闭管理窗口，避免中断存档写入。"));
++        return;
++    }
++    QMainWindow::closeEvent(event);
++}
++#endif
++
+ void MainWindow::resizeEvent(QResizeEvent* event) {
+     emit WindowResized(event);
+     QMainWindow::resizeEvent(event);
+@@ -1302,6 +1418,13 @@ void MainWindow::dropEvent(QDropEvent* event) {
+         return;
+ 
+     QString filePath = urls.first().toLocalFile();
++#ifdef PS4_MAC_EDITION
++    if (QFileInfo(filePath).isDir()) {
++        event->acceptProposedAction();
++        ImportGameDirectory(filePath);
++        return;
++    }
++#endif
+     bool isExecutable = false;
+ 
+ #ifdef Q_OS_WIN
+@@ -1444,7 +1567,19 @@ tr("No emulator version was selected.\nThe Version Manager menu will then open.\
+         return;
+     }
+ 
+-    QStringList final_args{"--game", QString::fromStdWString(path.wstring())};
++#ifdef PS4_MAC_EDITION
++    const QString gamePath = QString::fromStdString(path.string());
++    const QString problem = MacEdition::Preflight(selectedVersion, gamePath);
++    if (!problem.isEmpty()) {
++        QMessageBox::warning(this, QStringLiteral("暂时无法启动"), problem);
++        return;
++    }
++    if (!MacEdition::IsValidatedSample(gamePath) &&
++        QMessageBox::question(this, QStringLiteral("尚未验证的游戏样本"),
++            QStringLiteral("这个游戏版本尚未通过本发行版验证，可能无法启动、出现画面或存档问题。是否尝试？\n不会修改原游戏文件。"),
++            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) return;
++#endif
++    QStringList final_args{"--game", QString::fromStdString(path.string())};
+ 
+     final_args.append(args);
+ 
+diff --git a/src/qt_gui/main_window.h b/src/qt_gui/main_window.h
+index fb0955d..1a46db4 100644
+--- a/src/qt_gui/main_window.h
++++ b/src/qt_gui/main_window.h
+@@ -58,6 +58,12 @@ private Q_SLOTS:
+ private:
+     Ui_MainWindow* ui;
+     void AddUiWidgets();
++#ifdef PS4_MAC_EDITION
++    void ImportGameDirectory(QString directory = {});
++    bool editionImportRunning = false;
++    QAction* editionImport = nullptr;
++    QAction* editionHelp = nullptr;
++#endif
+     void UpdateToolbarLabels();
+     void UpdateToolbarButtons();
+     QWidget* createButtonWithLabel(QPushButton* button, const QString& labelText, bool showLabel);
+@@ -111,7 +117,7 @@ private:
+     std::shared_ptr<CompatibilityInfoClass> m_compat_info =
+         std::make_shared<CompatibilityInfoClass>();
+ 
+-    QTranslator* translator;
++    QTranslator* translator = nullptr;
+     std::shared_ptr<gui_settings> m_gui_settings;
+ 
+     std::filesystem::path last_game_path;
+@@ -128,6 +134,9 @@ protected:
+     void dropEvent(QDropEvent* event) override;
+ 
+     void resizeEvent(QResizeEvent* event) override;
++#ifdef PS4_MAC_EDITION
++    void closeEvent(QCloseEvent* event) override;
++#endif
+ 
+     std::filesystem::path last_install_dir = "";
+     bool delete_file_on_install = false;
+diff --git a/src/mac_edition/compatibility.h b/src/mac_edition/compatibility.h
+new file mode 100644
+index 0000000..968220d
+--- /dev/null
++++ b/src/mac_edition/compatibility.h
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <QCryptographicHash>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QProcessEnvironment>
++#include <QStringList>
++
++namespace MacEdition {
++struct SampleFingerprint {
++    QByteArray eboot;
++    QByteArray module;
++};
++inline SampleFingerprint RageboundFingerprint() {
++    return {"0016e6fe7448d66e01f52e19dba5c659b05be8b16e46a60ed0c47fa049ff3234",
++            "c585d548fb29a4de9c7444de108893a3a68f494df2d11c169e0b7046946fa928"};
++}
++inline QByteArray FileDigest(const QString& path) {
++    QFile file(path);
++    if (!file.open(QIODevice::ReadOnly)) return {};
++    QCryptographicHash hash(QCryptographicHash::Sha256);
++    return hash.addData(&file) ? hash.result().toHex() : QByteArray{};
++}
++inline bool MatchesSample(const QString& game,
++                          const SampleFingerprint& expected = RageboundFingerprint()) {
++    return expected.eboot.size() == 64 && expected.module.size() == 64 &&
++        FileDigest(game) == expected.eboot &&
++        FileDigest(QFileInfo(game).dir().filePath("Media/Modules/Il2cppUserAssemblies.prx")) == expected.module;
++}
++inline void ApplyGameCompatibility(QProcessEnvironment& env, const QStringList& args,
++                                   const SampleFingerprint& expected = RageboundFingerprint()) {
++    env.remove("SHADPS4_MAC_SPLIT_AVX_STORES");
++    int index = args.indexOf("--game");
++    if (index < 0) index = args.indexOf("-g");
++    if (index >= 0 && index + 1 < args.size() && MatchesSample(args[index + 1], expected))
++        env.insert("SHADPS4_MAC_SPLIT_AVX_STORES", "1");
++}
++}
+diff --git a/src/mac_edition/import_dialog.cpp b/src/mac_edition/import_dialog.cpp
+new file mode 100644
+index 0000000..46b24ca
+--- /dev/null
++++ b/src/mac_edition/import_dialog.cpp
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "import_dialog.h"
++#include <algorithm>
++#include <QLabel>
++#include <QPointer>
++#include <QProgressBar>
++#include <QPushButton>
++#include <QTimer>
++#include <QVBoxLayout>
++#include <QtConcurrent/QtConcurrentRun>
++#include <chrono>
++
++namespace MacEdition {
++ImportDialog::ImportDialog(ImportOptions opts, QWidget* parent)
++    : QDialog(parent), options(std::move(opts)) {
++    setWindowTitle(QStringLiteral("复制游戏到独立游戏库"));
++    setWindowModality(Qt::ApplicationModal);
++    setMinimumWidth(520);
++    auto* layout = new QVBoxLayout(this);
++    description = new QLabel(QStringLiteral("正在扫描游戏文件……"), this);
++    description->setObjectName("importPhase");
++    detail = new QLabel(QStringLiteral("只复制，不移动原件；校验完成后才出现在游戏库。"), this);
++    detail->setWordWrap(true);
++    detail->setTextFormat(Qt::PlainText);
++    bar = new QProgressBar(this);
++    bar->setObjectName("importProgress");
++    bar->setRange(0, 0);
++    cancelButton = new QPushButton(QStringLiteral("取消导入"), this);
++    cancelButton->setObjectName("cancelImport");
++    cancelButton->setAccessibleName(QStringLiteral("取消导入"));
++    layout->addWidget(description); layout->addWidget(detail); layout->addWidget(bar); layout->addWidget(cancelButton);
++    connect(cancelButton, &QPushButton::clicked, this, &ImportDialog::reject);
++    connect(&watcher, &QFutureWatcher<ImportResult>::finished, this, [this] {
++        outcome = watcher.result();
++        finished = true;
++        accept();
++    });
++    QTimer::singleShot(0, this, [this] { Start(); });
++}
++ImportDialog::~ImportDialog() {
++    cancelled->store(true);
++    // On forced dialog teardown the worker must not outlive the data it owns.
++    watcher.waitForFinished();
++}
++void ImportDialog::Start() {
++    const QPointer<ImportDialog> receiver(this);
++    const auto token = cancelled;
++    const auto opts = options;
++    watcher.setFuture(QtConcurrent::run([receiver, token, opts] {
++        auto last = std::chrono::steady_clock::now();
++        ImportPhase previous = ImportPhase::Publishing;
++        return ImportGame(opts, *token, [&](const ImportProgress& progress) {
++            const auto now = std::chrono::steady_clock::now();
++            if (progress.phase == previous && now - last < std::chrono::milliseconds(80) && progress.completed != progress.total) return;
++            last = now; previous = progress.phase;
++            if (!receiver) return;
++            QMetaObject::invokeMethod(receiver, [receiver, progress] {
++                if (receiver) receiver->ShowProgress(progress);
++            }, Qt::QueuedConnection);
++        });
++    }));
++}
++void ImportDialog::reject() {
++    if (finished) { QDialog::reject(); return; }
++    cancelled->store(true);
++    cancelButton->setEnabled(false);
++    description->setText(QStringLiteral("正在取消并清理本次临时副本……"));
++    // Do not close until the worker acknowledges cancellation and releases its temporary files.
++}
++void ImportDialog::ShowProgress(const ImportProgress& progress) {
++    if (cancelled->load()) return;
++    switch (progress.phase) {
++    case ImportPhase::Scanning: description->setText(QStringLiteral("正在扫描文件与检查可用空间……")); break;
++    case ImportPhase::Copying: description->setText(QStringLiteral("正在复制游戏（原件保留）……")); break;
++    case ImportPhase::Verifying: description->setText(QStringLiteral("正在逐文件校验 SHA-256……")); break;
++    case ImportPhase::Publishing: description->setText(QStringLiteral("校验通过，正在正式入库……")); break;
++    }
++    if (progress.total > 0) {
++        bar->setRange(0, 1000);
++        const double ratio = std::clamp(double(progress.completed) / double(progress.total), 0.0, 1.0);
++        bar->setValue(int(ratio * 1000));
++        detail->setText(QStringLiteral("%1\n%2 / %3 MiB").arg(progress.file)
++                       .arg(progress.completed / 1048576.0, 0, 'f', 1).arg(progress.total / 1048576.0, 0, 'f', 1));
++    } else bar->setRange(0, 0);
++}
++}
+diff --git a/src/mac_edition/import_dialog.h b/src/mac_edition/import_dialog.h
+new file mode 100644
+index 0000000..acd304e
+--- /dev/null
++++ b/src/mac_edition/import_dialog.h
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <QDialog>
++#include <QFutureWatcher>
++#include <memory>
++#include "managed_import.h"
++class QLabel;
++class QProgressBar;
++class QPushButton;
++namespace MacEdition {
++class ImportDialog final : public QDialog {
++public:
++    explicit ImportDialog(ImportOptions options, QWidget* parent = nullptr);
++    ~ImportDialog() override;
++    ImportResult result() const { return outcome; }
++protected:
++    void reject() override;
++private:
++    void Start();
++    void ShowProgress(const ImportProgress& progress);
++    ImportOptions options;
++    std::shared_ptr<std::atomic_bool> cancelled = std::make_shared<std::atomic_bool>(false);
++    QFutureWatcher<ImportResult> watcher;
++    ImportResult outcome;
++    QLabel* description;
++    QLabel* detail;
++    QProgressBar* bar;
++    QPushButton* cancelButton;
++    bool finished = false;
++};
++}
+diff --git a/src/mac_edition/managed_import.cpp b/src/mac_edition/managed_import.cpp
+new file mode 100644
+index 0000000..971b687
+--- /dev/null
++++ b/src/mac_edition/managed_import.cpp
+@@ -0,0 +1,342 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "managed_import.h"
++
++#include <cerrno>
++#include <cstring>
++#include <filesystem>
++#include <limits>
++#include <memory>
++#include <stdexcept>
++#include <vector>
++#include <fcntl.h>
++#include <stdio.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <QCryptographicHash>
++#include <QDateTime>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QLockFile>
++#include <QRegularExpression>
++#include <QSaveFile>
++#include <QStorageInfo>
++#include <QTemporaryDir>
++#include <QUuid>
++#include <QtEndian>
++
++namespace MacEdition {
++namespace {
++namespace fs = std::filesystem;
++constexpr qint64 ReserveBytes = 64 * 1024 * 1024;
++struct Cancelled {};
++[[noreturn]] void Fail(const QString& text) { throw std::runtime_error(text.toStdString()); }
++void CheckCancel(const std::atomic_bool& flag) { if (flag.load()) throw Cancelled{}; }
++struct Fd {
++    int n = -1;
++    explicit Fd(int value) : n(value) {}
++    ~Fd() { if (n >= 0) ::close(n); }
++    Fd(const Fd&) = delete;
++    Fd& operator=(const Fd&) = delete;
++};
++struct Entry { QString name; struct stat state; bool directory; };
++bool Within(const QString& path, const QString& parent) {
++    return path == parent || path.startsWith(parent + '/');
++}
++bool SameFile(const struct stat& a, const struct stat& b) {
++    return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
++           a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec &&
++           a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec &&
++           a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec &&
++           a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec;
++}
++int OpenSource(int rootFd, const QString& relative) {
++    // Open each ancestor without following symlinks, including during a source-tree race.
++    const auto parts = relative.split('/');
++    int dir = ::dup(rootFd);
++    if (dir < 0) Fail(QStringLiteral("无法读取源目录。"));
++    for (int i = 0; i < parts.size(); ++i) {
++        const auto part = QFile::encodeName(parts[i]);
++        int next = ::openat(dir, part.constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK |
++                          (i + 1 < parts.size() ? O_DIRECTORY : 0));
++        ::close(dir);
++        if (next < 0) Fail(QStringLiteral("源文件无法读取或在导入期间变化：%1").arg(relative));
++        dir = next;
++    }
++    struct stat state{};
++    if (::fstat(dir, &state) != 0 || !S_ISREG(state.st_mode)) {
++        ::close(dir);
++        Fail(QStringLiteral("源文件被替换为特殊文件：%1").arg(relative));
++    }
++    return dir;
++}
++QString ReadTitleId(const QByteArray& sfo) {
++    auto u32 = [&](quint64 at) -> quint32 {
++        if (at + 4 > quint64(sfo.size())) Fail(QStringLiteral("param.sfo 越界或不完整。"));
++        return qFromLittleEndian<quint32>(sfo.constData() + at);
++    };
++    auto u16 = [&](quint64 at) -> quint16 {
++        if (at + 2 > quint64(sfo.size())) Fail(QStringLiteral("param.sfo 越界或不完整。"));
++        return qFromLittleEndian<quint16>(sfo.constData() + at);
++    };
++    if (sfo.size() < 20 || sfo.first(4) != QByteArray("\0PSF", 4) || u32(4) != 0x101)
++        Fail(QStringLiteral("param.sfo 格式无效，不会导入。"));
++    const quint64 keys = u32(8), values = u32(12), count = u32(16);
++    if (count > 4096 || keys < 20 + count * 16 || values < keys || values > quint64(sfo.size()))
++        Fail(QStringLiteral("param.sfo 索引无效。"));
++    QString title, category;
++    for (quint64 i = 0; i < count; ++i) {
++        const quint64 row = 20 + i * 16, key = keys + u16(row), len = u32(row + 4);
++        const quint64 maxLen = u32(row + 8), val = values + u32(row + 12);
++        if (key >= values || len > maxLen || val + maxLen > quint64(sfo.size()))
++            Fail(QStringLiteral("param.sfo 字段越界。"));
++        auto end = sfo.indexOf('\0', key);
++        if (end < 0 || quint64(end) >= values) Fail(QStringLiteral("param.sfo 字段名无效。"));
++        const auto name = sfo.mid(key, end - key);
++        if (name != "TITLE_ID" && name != "CATEGORY") continue;
++        if (u16(row + 2) != 0x204 || len < 2 || sfo[val + len - 1] != '\0')
++            Fail(QStringLiteral("param.sfo 游戏标识格式无效。"));
++        const auto text = QString::fromUtf8(sfo.mid(val, len - 1));
++        QString& field = name == "TITLE_ID" ? title : category;
++        if (!field.isEmpty()) Fail(QStringLiteral("param.sfo 包含重复游戏标识。"));
++        field = text;
++    }
++    if (!QRegularExpression("^CUSA[0-9]{5}$").match(title).hasMatch() || category != "gd")
++        Fail(QStringLiteral("请选择完整的 PS4 基础游戏目录（CUSA 编号、gd 类型），不是更新包或 DLC。"));
++    return title;
++}
++QString ProspectiveCanonicalPath(QString path) {
++    QStringList tail;
++    while (!QFileInfo::exists(path) && !QFileInfo(path).isSymLink()) {
++        const QFileInfo info(path);
++        tail.prepend(info.fileName());
++        const auto parent = info.absolutePath();
++        if (parent == path) Fail(QStringLiteral("目标目录路径无效。"));
++        path = parent;
++    }
++    const auto existing = QFileInfo(path).canonicalFilePath();
++    if (existing.isEmpty()) Fail(QStringLiteral("目标目录包含无法解析的链接。"));
++    return QDir::cleanPath(QDir(existing).filePath(tail.join('/')));
++}
++void EnsureDir(const QString& path) {
++    if (QFileInfo(path).isSymLink() || !QDir().mkpath(path) || !QFileInfo(path).isDir())
++        Fail(QStringLiteral("目标目录不可写或是符号链接：%1").arg(path));
++}
++void RecoverOwnedJobs(const QString& staging) {
++    for (const auto& info : QDir(staging).entryInfoList({"job-*"}, QDir::Dirs | QDir::NoDotAndDotDot)) {
++        if (info.isSymLink()) continue;
++        QFile marker(info.filePath() + "/owner.json");
++        if (QFileInfo(marker).isSymLink() || !marker.open(QIODevice::ReadOnly) || marker.size() > 4096) continue;
++        const auto object = QJsonDocument::fromJson(marker.readAll()).object();
++        if (object.value("schema") != "PS4MacEditionImportJob/1") continue;
++        if (!QDir(info.filePath()).removeRecursively())
++            Fail(QStringLiteral("上次未完成的导入暂存目录无法清理：%1").arg(info.filePath()));
++    }
++}
++}
++
++ImportResult ImportGame(const ImportOptions& options, const std::atomic_bool& cancel,
++                        const ImportNotify& notify) {
++    ImportResult result;
++    QString receiptPath;
++    bool receiptOwned = false;
++    std::unique_ptr<QLockFile> lock;
++    std::unique_ptr<QTemporaryDir> job;
++    try {
++        auto report = [&](ImportPhase phase, QString file = {}, qint64 done = 0, qint64 total = 0) {
++            CheckCancel(cancel);
++            if (notify) notify({phase, file, done, total});
++            CheckCancel(cancel);
++        };
++        report(ImportPhase::Scanning);
++        const QFileInfo input(options.source);
++        if (input.isSymLink() || !input.isDir()) Fail(QStringLiteral("请选择真实的游戏文件夹，不支持符号链接。"));
++        const QString source = input.canonicalFilePath();
++        if (!QFileInfo(source + "/eboot.bin").isFile() || !QFileInfo(source + "/sce_sys/param.sfo").isFile())
++            Fail(QStringLiteral("请选择直接包含 eboot.bin 和 sce_sys/param.sfo 的完整游戏目录。"));
++        const QFileInfo rootInfo(options.dataRoot);
++        if (!rootInfo.isAbsolute() || rootInfo.isSymLink())
++            Fail(QStringLiteral("应用数据目录必须是绝对路径且不是符号链接。"));
++        // Resolve existing ancestors as well as the future leaf (e.g. macOS /var -> /private/var).
++        // Containment must be checked before mkpath, or even a rejected import can alter its source.
++        QString root = ProspectiveCanonicalPath(rootInfo.absoluteFilePath());
++        if (Within(root, source)) Fail(QStringLiteral("不能从包含应用数据目录的父文件夹导入。"));
++        EnsureDir(root);
++        root = QFileInfo(root).canonicalFilePath();
++        if (Within(root, source)) Fail(QStringLiteral("源目录包含应用数据目录。"));
++        const QString library = root + "/Games", staging = root + "/.imports";
++        if (Within(source, library) || Within(source, staging))
++            Fail(QStringLiteral("该目录已在应用游戏库或导入暂存区，无需再次导入。"));
++        EnsureDir(library); EnsureDir(staging);
++        Fd libraryFd(::open(QFile::encodeName(library).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
++        struct stat libraryState{};
++        if (libraryFd.n < 0 || ::fstat(libraryFd.n, &libraryState) != 0)
++            Fail(QStringLiteral("无法锁定游戏库目录。"));
++        lock = std::make_unique<QLockFile>(staging + "/import.lock");
++        lock->setStaleLockTime(0);
++        if (!lock->tryLock(0)) Fail(QStringLiteral("另一个导入任务正在运行，请稍后再试。"));
++        RecoverOwnedJobs(staging);
++        Fd rootFd(::open(QFile::encodeName(source).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
++        if (rootFd.n < 0) Fail(QStringLiteral("无法打开游戏源目录。"));
++        std::vector<Entry> entries;
++        qint64 total = 0;
++        const fs::path sourcePath(source.toStdString());
++        for (const auto& item : fs::recursive_directory_iterator(sourcePath)) {
++            CheckCancel(cancel);
++            const QString relative = QString::fromStdString(item.path().lexically_relative(sourcePath).generic_string());
++            struct stat state{};
++            if (::lstat(item.path().c_str(), &state) != 0 || (!S_ISREG(state.st_mode) && !S_ISDIR(state.st_mode)))
++                Fail(QStringLiteral("源目录含符号链接或特殊文件：%1").arg(relative));
++            const bool dir = S_ISDIR(state.st_mode);
++            if (!dir) {
++                if (state.st_size < 0 || state.st_size > std::numeric_limits<qint64>::max() - total - ReserveBytes)
++                    Fail(QStringLiteral("游戏文件大小无效。"));
++                total += state.st_size;
++            }
++            entries.push_back({relative, state, dir});
++            if (entries.size() > 1000000) Fail(QStringLiteral("目录文件数过多，请确认选中的是单个游戏。"));
++        }
++        auto find = [&](const QString& name) -> const Entry& {
++            for (const auto& e : entries) if (e.name == name && !e.directory) return e;
++            Fail(QStringLiteral("游戏缺少 %1。").arg(name));
++        };
++        const auto& boot = find("eboot.bin");
++        if (boot.state.st_size == 0) Fail(QStringLiteral("eboot.bin 是空文件。"));
++        const auto& metadata = find("sce_sys/param.sfo");
++        if (metadata.state.st_size > 1024 * 1024) Fail(QStringLiteral("param.sfo 超出合理大小。"));
++        Fd sfoFd(OpenSource(rootFd.n, metadata.name));
++        QFile sfo;
++        if (!sfo.open(sfoFd.n, QIODevice::ReadOnly, QFileDevice::DontCloseHandle)) Fail(QStringLiteral("无法读取 param.sfo。"));
++        const QString titleId = ReadTitleId(sfo.read(1024 * 1024 + 1));
++        result.destination = library + '/' + titleId;
++        if (QFileInfo::exists(result.destination) || QFileInfo(result.destination).isSymLink())
++            Fail(QStringLiteral("游戏库已存在 %1。没有覆盖现有游戏或存档；请直接使用已有副本。").arg(titleId));
++        const auto available = options.availableBytes ? options.availableBytes(library) : QStorageInfo(library).bytesAvailable();
++        if (available < 0 || available < total + ReserveBytes)
++            Fail(QStringLiteral("磁盘空间不足或无法读取容量。需要至少 %1 MiB（含安全余量）。原文件未动。")
++                 .arg((total + ReserveBytes + 1048575) / 1048576));
++        job = std::make_unique<QTemporaryDir>(staging + "/job-XXXXXX");
++        if (!job->isValid()) Fail(QStringLiteral("无法创建导入暂存目录。"));
++        QFile marker(job->path() + "/owner.json");
++        if (!marker.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
++            marker.write("{\"schema\":\"PS4MacEditionImportJob/1\"}") < 0 || !marker.flush())
++            Fail(QStringLiteral("无法记录导入事务。"));
++        marker.close();
++        const QString payload = job->path() + "/payload";
++        EnsureDir(payload);
++        qint64 copied = 0;
++        QJsonArray files;
++        struct Copied { QString name; QByteArray hash; };
++        std::vector<Copied> copiedFiles;
++        for (const auto& e : entries) {
++            CheckCancel(cancel);
++            const QString target = payload + '/' + e.name;
++            if (e.directory) { EnsureDir(target); continue; }
++            EnsureDir(QFileInfo(target).absolutePath());
++            Fd in(OpenSource(rootFd.n, e.name));
++            struct stat opened{};
++            if (::fstat(in.n, &opened) != 0 || !S_ISREG(opened.st_mode) || !SameFile(opened, e.state))
++                Fail(QStringLiteral("扫描后源文件发生变化：%1。请停止修改源游戏后重试。").arg(e.name));
++            QFile output(target);
++            if (!output.open(QIODevice::WriteOnly | QIODevice::NewOnly))
++                Fail(QStringLiteral("无法创建副本文件：%1").arg(e.name));
++            QCryptographicHash hash(QCryptographicHash::Sha256);
++            QByteArray buffer(1024 * 1024, Qt::Uninitialized);
++            qint64 size = 0;
++            report(ImportPhase::Copying, e.name, copied, total);
++            while (true) {
++                CheckCancel(cancel);
++                ssize_t n = ::read(in.n, buffer.data(), buffer.size());
++                if (n < 0 && errno == EINTR) continue;
++                if (n < 0) Fail(QStringLiteral("读取失败：%1").arg(e.name));
++                if (n == 0) break;
++                if (size + n > e.state.st_size) Fail(QStringLiteral("复制时源文件变大：%1").arg(e.name));
++                if (output.write(buffer.constData(), n) != n) Fail(QStringLiteral("写入失败，可能磁盘空间耗尽：%1").arg(e.name));
++                hash.addData(QByteArrayView(buffer.constData(), n));
++                size += n; copied += n;
++                report(ImportPhase::Copying, e.name, copied, total);
++            }
++            struct stat after{};
++            if (size != e.state.st_size || ::fstat(in.n, &after) != 0 || !SameFile(after, e.state))
++                Fail(QStringLiteral("复制期间源文件发生变化：%1").arg(e.name));
++            if (!output.flush() || ::fsync(output.handle()) != 0 ||
++                ::fchmod(output.handle(), e.state.st_mode & 0777) != 0)
++                Fail(QStringLiteral("无法完成副本落盘：%1").arg(e.name));
++            output.close();
++            const auto digest = hash.result().toHex();
++            copiedFiles.push_back({e.name, digest});
++            files.append(QJsonObject{{"path", e.name}, {"bytes", double(size)}, {"sha256", QString::fromLatin1(digest)}});
++        }
++        qint64 verified = 0;
++        for (const auto& e : copiedFiles) {
++            report(ImportPhase::Verifying, e.name, verified, total);
++            QFile file(payload + '/' + e.name);
++            if (!file.open(QIODevice::ReadOnly)) Fail(QStringLiteral("无法校验副本：%1").arg(e.name));
++            QCryptographicHash hash(QCryptographicHash::Sha256);
++            while (!file.atEnd()) {
++                CheckCancel(cancel);
++                const auto buffer = file.read(1024 * 1024);
++                if (file.error() != QFileDevice::NoError) Fail(QStringLiteral("副本读取失败：%1").arg(e.name));
++                hash.addData(buffer); verified += buffer.size();
++                report(ImportPhase::Verifying, e.name, verified, total);
++            }
++            if (hash.result().toHex() != e.hash) Fail(QStringLiteral("副本校验不一致：%1；不会入库。").arg(e.name));
++        }
++        // Detect replacements/removals/additions made after individual files were copied.
++        size_t seen = 0;
++        for (const auto& item : fs::recursive_directory_iterator(sourcePath)) { CheckCancel(cancel); ++seen; }
++        if (seen != entries.size()) Fail(QStringLiteral("源目录内容在导入期间变化，请重试。"));
++        for (const auto& e : entries) {
++            CheckCancel(cancel);
++            struct stat now{};
++            const auto path = QFile::encodeName(source + '/' + e.name);
++            if (::lstat(path.constData(), &now) != 0 || !SameFile(now, e.state))
++                Fail(QStringLiteral("源目录在导入期间变化：%1").arg(e.name));
++        }
++        report(ImportPhase::Publishing, titleId, total, total);
++        const QString receipts = root + "/import-receipts";
++        EnsureDir(receipts);
++        receiptPath = receipts + '/' + titleId + '-' + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".json";
++        QSaveFile receipt(receiptPath);
++        QJsonObject record{{"schema", "PS4MacEditionImport/1"}, {"state", "copy-verified"},
++                           {"title_id", titleId}, {"source", source}, {"destination", result.destination},
++                           {"created_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
++                           {"bytes", double(total)}, {"files", files}};
++        const auto data = QJsonDocument(record).toJson();
++        if (!receipt.open(QIODevice::WriteOnly) || receipt.write(data) != data.size() || !receipt.commit())
++            Fail(QStringLiteral("无法写入导入校验记录，未入库。"));
++        receiptOwned = true;
++        CheckCancel(cancel);
++        struct stat currentLibrary{};
++        if (::lstat(QFile::encodeName(library).constData(), &currentLibrary) != 0 ||
++            !S_ISDIR(currentLibrary.st_mode) || currentLibrary.st_ino != libraryState.st_ino ||
++            currentLibrary.st_dev != libraryState.st_dev)
++            Fail(QStringLiteral("导入期间游戏库目录被移动或替换，未提交。"));
++        // Resolve the destination against the opened directory, not a potentially replaced symlink.
++        // EXCL also protects an empty existing directory created concurrently.
++        if (::renameatx_np(AT_FDCWD, QFile::encodeName(payload).constData(),
++                           libraryFd.n, QFile::encodeName(titleId).constData(), RENAME_EXCL) != 0)
++            Fail(QStringLiteral("游戏库出现同名条目或无法提交。没有覆盖现有内容：%1").arg(QString::fromLocal8Bit(strerror(errno))));
++        result.success = true;
++        result.receipt = receiptPath;
++        result.bytes = total;
++        result.files = int(copiedFiles.size());
++        // Publication is final. A cleanup warning must not be misreported as a failed import.
++        if (!job->remove()) result.error = QStringLiteral("游戏已入库，但空暂存目录清理未完成，下次导入会重试。");
++        return result;
++    } catch (const Cancelled&) {
++        result.cancelled = true;
++        result.error = QStringLiteral("已取消导入，原文件未改动。");
++    } catch (const std::exception& e) {
++        result.error = QString::fromUtf8(e.what());
++    }
++    if (receiptOwned && !QFile::remove(receiptPath))
++        result.error += QStringLiteral(" 校验记录清理未完成：%1").arg(receiptPath);
++    if (job && job->isValid() && !job->remove())
++        result.error += QStringLiteral(" 暂存清理未完成，请保留原文件；下次导入会重试：%1").arg(job->path());
++    return result;
++}
++}
+diff --git a/src/mac_edition/managed_import.h b/src/mac_edition/managed_import.h
+new file mode 100644
+index 0000000..7a67529
+--- /dev/null
++++ b/src/mac_edition/managed_import.h
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <atomic>
++#include <functional>
++#include <QString>
++
++namespace MacEdition {
++enum class ImportPhase { Scanning, Copying, Verifying, Publishing };
++struct ImportProgress {
++    ImportPhase phase;
++    QString file;
++    qint64 completed = 0;
++    qint64 total = 0;
++};
++struct ImportOptions {
++    QString source;
++    QString dataRoot;
++    // An optional capacity provider allows deterministic low-space tests.
++    std::function<qint64(const QString&)> availableBytes;
++};
++struct ImportResult {
++    bool success = false;
++    bool cancelled = false;
++    QString error;
++    QString destination;
++    QString receipt;
++    qint64 bytes = 0;
++    int files = 0;
++};
++using ImportNotify = std::function<void(const ImportProgress&)>;
++// Blocking worker function. The UI runs this through QtConcurrent; never edits the source.
++ImportResult ImportGame(const ImportOptions&, const std::atomic_bool& cancel,
++                        const ImportNotify& notify = {});
++}
+diff --git a/src/mac_edition/profile.cpp b/src/mac_edition/profile.cpp
+new file mode 100644
+index 0000000..fb1aa6c
+--- /dev/null
++++ b/src/mac_edition/profile.cpp
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "profile.h"
++#include "compatibility.h"
++
++#include <cstdlib>
++#include <stdexcept>
++#include <QCoreApplication>
++#include <QCryptographicHash>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QOperatingSystemVersion>
++#include <QSysInfo>
++#include <QTemporaryFile>
++#include "common/versions.h"
++#include "core/emulator_settings.h"
++#include "qt_gui/gui_settings.h"
++
++namespace MacEdition {
++namespace {
++QString RootString() { return QString::fromStdString(DataRoot().string()); }
++}
++
++std::filesystem::path DataRoot() {
++    const char* custom = std::getenv("PS4_MAC_EDITION_DATA_ROOT");
++    if (custom && *custom) {
++        std::filesystem::path root(custom);
++        if (!root.is_absolute()) throw std::runtime_error("Data root must be absolute");
++        return root.lexically_normal();
++    }
++    const char* home = std::getenv("HOME");
++    if (!home || !*home || !std::filesystem::path(home).is_absolute())
++        throw std::runtime_error("HOME must identify an absolute user home directory");
++    return std::filesystem::path(home) / "Library/Application Support/PS4MacEdition";
++}
++
++void PrepareDirectories() {
++    const auto root = DataRoot();
++    for (const char* name : {"user", "launcher", "Games", "Addons"}) {
++        std::filesystem::create_directories(root / name);
++    }
++    QTemporaryFile probe(RootString() + "/.write-probe-XXXXXX");
++    if (!probe.open()) throw std::runtime_error("Application data is not writable");
++    probe.close();
++    probe.remove();
++}
++
++void ConfigureDefaults() {
++    if (EmulatorSettings.GetGameInstallDirs().empty()) {
++        EmulatorSettings.AddGameInstallDir(DataRoot() / "Games");
++        EmulatorSettings.SetAddonInstallDir(DataRoot() / "Addons");
++    }
++    gui_settings settings;
++    const QString saved = settings.GetValue(gui::vm_versionSelected).toString();
++    const auto previous = VersionManager::GetVersionList();
++    QString replacement;
++    for (const auto& [slot, label] : {std::pair{"stable", "内置稳定核心 · v1"},
++                                    std::pair{"candidate", "候选核心 · 尚未验收"}}) {
++        const QString exe = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(
++            QString("../Resources/runtime/%1/shadps4").arg(slot));
++        if (!QFileInfo(exe).isExecutable()) continue;
++        for (const auto& old : previous) {
++            if (old.name == label && saved == QString::fromStdString(old.path))
++                replacement = exe;
++        }
++        VersionManager::Version version{};
++        version.name = label;
++        version.path = exe.toStdString();
++        version.codename = slot;
++        version.date = "2026-09-27";
++        version.type = VersionManager::VersionType::Custom;
++        VersionManager::AddNewVersion(version);
++        if (saved.isEmpty() && QString(slot) == "stable") replacement = exe;
++    }
++    if (!replacement.isEmpty()) settings.SetValue(gui::vm_versionSelected, replacement);
++    settings.SetValue(gui::gen_checkForUpdates, false);
++    settings.SetValue(gui::vm_checkOnStartup, false);
++}
++
++QString Preflight(const QString& executable, const QString& game) {
++    if (QSysInfo::currentCpuArchitecture() != "arm64")
++        return QStringLiteral("这个测试版面向 Apple Silicon Mac，请使用对应硬件的版本。");
++    if (QOperatingSystemVersion::current().majorVersion() < 26)
++        return QStringLiteral("内置核心需要 macOS 26 或更新版本。请勿通过关闭系统保护绕过要求。");
++    if (!QFileInfo::exists("/Library/Apple/usr/libexec/oah/libRosettaRuntime"))
++        return QStringLiteral("需要 Apple Rosetta 才能运行内置核心。请完成系统提供的 Rosetta 安装后再试。");
++    if (!QFileInfo(executable).isExecutable())
++        return QStringLiteral("找不到可运行的核心。请重新安装完整应用，或在核心列表切回内置稳定核心。");
++    const QDir runtime(QFileInfo(executable).absolutePath());
++    for (const char* name : {"libvulkan.dylib", "libvulkan_kosmickrisp.dylib", "kosmickrisp_mesa_icd.json"}) {
++        if (!QFileInfo(runtime.filePath(name)).isReadable())
++            return QStringLiteral("核心的图形组件不完整：%1。请重新安装完整应用。").arg(name);
++    }
++    QFileInfo boot(game);
++    if (!boot.isFile() || !boot.isReadable() || boot.fileName() != "eboot.bin")
++        return QStringLiteral("请选择包含 eboot.bin 的已解包游戏文件夹。当前版本不负责解密或安装 PKG。");
++    if (!QFileInfo(boot.dir().filePath("sce_sys/param.sfo")).isReadable())
++        return QStringLiteral("游戏缺少 sce_sys/param.sfo，无法确认其内容。请检查自己导出的游戏目录。");
++    return {};
++}
++
++bool IsValidatedSample(const QString& game) {
++    return MatchesSample(game);
++}
++
++void ConfigureEnvironment(QProcessEnvironment& env, const QString& executable, const QStringList& args) {
++    env.remove("DYLD_INSERT_LIBRARIES");
++    env.remove("DYLD_FALLBACK_LIBRARY_PATH");
++    env.remove("SHADPS4_MAC_SPLIT_AVX_STORES");
++    env.remove("SHADPS4_ENABLE_IPC");
++    const QDir runtime(QFileInfo(executable).absolutePath());
++    env.insert("DYLD_LIBRARY_PATH", runtime.absolutePath());
++    env.insert("VK_DRIVER_FILES", runtime.filePath("kosmickrisp_mesa_icd.json"));
++    env.remove("VK_ICD_FILENAMES");
++    ApplyGameCompatibility(env, args);
++}
++
++QString FailureMessage(int exitCode, const QByteArray& stderrTail) {
++    if (stderrTail.contains("rosetta error:"))
++        return QStringLiteral("核心遇到 Rosetta 兼容性错误，未能继续。请切回稳定核心；未知游戏仍需要单独验证。");
++    if (stderrTail.contains("Library not loaded") || stderrTail.contains("dyld"))
++        return QStringLiteral("核心未能加载所需组件。请重新安装完整应用，保留现有游戏和存档。");
++    return QStringLiteral("游戏核心异常退出（代码 %1）。你的游戏和存档没有被删除；可切回稳定核心重试，并查看本地日志。").arg(exitCode);
++}
++}
+diff --git a/src/mac_edition/profile.h b/src/mac_edition/profile.h
+new file mode 100644
+index 0000000..379b4b8
+--- /dev/null
++++ b/src/mac_edition/profile.h
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <filesystem>
++#include <QString>
++#include <QStringList>
++#include <QProcessEnvironment>
++
++namespace MacEdition {
++std::filesystem::path DataRoot();
++void PrepareDirectories();
++void ConfigureDefaults();
++QString Preflight(const QString& executable, const QString& game);
++bool IsValidatedSample(const QString& game);
++void ConfigureEnvironment(QProcessEnvironment& env, const QString& executable,
++                          const QStringList& args);
++QString FailureMessage(int exitCode, const QByteArray& stderrTail);
++}

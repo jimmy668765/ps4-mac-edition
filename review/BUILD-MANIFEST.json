@@ -1,0 +1,18 @@
+{
+  "product": "PS4 Mac Edition",
+  "version": "0.1.2-private-review",
+  "release_ready": false,
+  "channel": "private-review",
+  "signing": "ad-hoc; no Developer ID signature or notarization",
+  "launcher_base": "a2ffd0f38603457d294912a61939e453fbd42de9",
+  "core_base": "a099dce8c1db4e5915ddfe8fb10f0a404cc0a026",
+  "qt": "6.10.0",
+  "runtimes": {
+    "stable": {
+      "shadps4": "9b05d82378e46b734600fdb37314ae6b55586f33e0c4e148375ea9da5d260f20",
+      "libvulkan.dylib": "21a6ccd331a29a6bab43755a7550eacd8809d85482bb9674177053f6200a3fb9",
+      "libvulkan_kosmickrisp.dylib": "eb7f4e84a7d4bebeaa3f86d4445256d5c5ca958ef8fea6f4c643abd03ec68b94",
+      "kosmickrisp_mesa_icd.json": "2e911c20cecec8dc125de0c178080a76049ac7fc235757833f8c08f2378eed04"
+    }
+  }
+}

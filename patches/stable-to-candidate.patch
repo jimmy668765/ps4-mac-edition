@@ -1,0 +1,11 @@
+--- a/src/core/cpu_patches.cpp
++++ b/src/core/cpu_patches.cpp
+@@ -536,6 +536,8 @@
+            dst.size == 256 && src.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            src.reg.value >= ZYDIS_REGISTER_YMM0 && src.reg.value <= ZYDIS_REGISTER_YMM15 &&
+            dst.mem.segment != ZYDIS_REGISTER_FS && dst.mem.segment != ZYDIS_REGISTER_GS &&
++           (dst.mem.base == ZYDIS_REGISTER_RIP || dst.mem.disp.size == 0 ||
++            (dst.mem.disp.value >= INT32_MIN && dst.mem.disp.value <= INT32_MAX - 16)) &&
+            (dst.mem.base == ZYDIS_REGISTER_NONE || dst.mem.base == ZYDIS_REGISTER_RIP ||
+             is_gpr64(dst.mem.base)) &&
+            (dst.mem.index == ZYDIS_REGISTER_NONE || is_gpr64(dst.mem.index));

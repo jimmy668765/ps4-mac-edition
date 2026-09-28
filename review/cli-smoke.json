@@ -1,0 +1,30 @@
+[
+  {
+    "case": "cold-profile-help-and-clean-exit",
+    "exit_code": 0,
+    "passed": true
+  },
+  {
+    "case": "bundled-core-registration",
+    "passed": true,
+    "count": 1
+  },
+  {
+    "case": "relocated-app-help-and-clean-exit",
+    "exit_code": 0,
+    "passed": true
+  },
+  {
+    "case": "relocation-repairs-core-paths",
+    "passed": true
+  },
+  {
+    "case": "failed-core-has-error-exit-status",
+    "exit_code": 1,
+    "passed": true
+  },
+  {
+    "case": "no-data-written-inside-app",
+    "passed": true
+  }
+]

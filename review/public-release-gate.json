@@ -1,0 +1,29 @@
+{
+  "version": "0.1.2-private-review",
+  "mode": "community-preview",
+  "public_release_ready": false,
+  "distribution_observations": {
+    "developer_id_signature": false,
+    "gatekeeper_accepted": false,
+    "notarization_ticket_stapled": false
+  },
+  "checks": {
+    "runtime_hashes_match": true,
+    "signature_integrity": true,
+    "privacy_scan_passed": false,
+    "clean_environment_installation_accepted": false,
+    "distribution_warnings_documented": true,
+    "new_app_gameplay_save_relaunch_accepted": false,
+    "candidate_core_accepted_if_shipped_as_stable": true,
+    "licenses_and_corresponding_source_closed": false,
+    "human_review_and_publication_scope_approved": false
+  },
+  "blocked_gates": [
+    "privacy_scan_passed",
+    "clean_environment_installation_accepted",
+    "new_app_gameplay_save_relaunch_accepted",
+    "licenses_and_corresponding_source_closed",
+    "human_review_and_publication_scope_approved"
+  ],
+  "actions_performed": "read-only; no security changes, signing, account login or upload"
+}

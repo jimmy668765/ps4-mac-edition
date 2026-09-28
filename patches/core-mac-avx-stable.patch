@@ -1,0 +1,383 @@
+diff --git a/src/core/cpu_patches.cpp b/src/core/cpu_patches.cpp
+index 7a360c6..6d7ff05 100644
+--- a/src/core/cpu_patches.cpp
++++ b/src/core/cpu_patches.cpp
+@@ -5,6 +5,7 @@
+ #include <atomic>
+ #include <bitset>
+ #include <climits>
++#include <cstdlib>
+ #include <cstring>
+ #include <map>
+ #include <memory>
+@@ -514,6 +515,58 @@ static void ReplaceMOVNTSD(void* address, const ZydisDecodedOperand*, Xbyak::Cod
+     ReplaceMOVNT(address, 0xF2);
+ }
+ 
++#if defined(__APPLE__)
++// Opt-in local experiment. Rosetta can abort instead of forwarding a fault when
++// a 256-bit store crosses writable/read-only pages (GPU memory tracking).
++static bool MacSplitAvxStoresEnabled() {
++    static const bool enabled = [] {
++        const char* value = std::getenv("SHADPS4_MAC_SPLIT_AVX_STORES");
++        return value != nullptr && std::strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++
++static bool FilterMacAvxStore(const ZydisDecodedOperand* operands) {
++    const auto& dst = operands[0];
++    const auto& src = operands[1];
++    const auto is_gpr64 = [](ZydisRegister reg) {
++        return reg >= ZYDIS_REGISTER_RAX && reg <= ZYDIS_REGISTER_R15;
++    };
++    return MacSplitAvxStoresEnabled() && dst.type == ZYDIS_OPERAND_TYPE_MEMORY &&
++           dst.size == 256 && src.type == ZYDIS_OPERAND_TYPE_REGISTER &&
++           src.reg.value >= ZYDIS_REGISTER_YMM0 && src.reg.value <= ZYDIS_REGISTER_YMM15 &&
++           dst.mem.segment != ZYDIS_REGISTER_FS && dst.mem.segment != ZYDIS_REGISTER_GS &&
++           (dst.mem.base == ZYDIS_REGISTER_NONE || dst.mem.base == ZYDIS_REGISTER_RIP ||
++            is_gpr64(dst.mem.base)) &&
++           (dst.mem.index == ZYDIS_REGISTER_NONE || is_gpr64(dst.mem.index));
++}
++
++static void GenerateMacSplitAvxStore(void* address, const ZydisDecodedOperand* operands,
++                                     Xbyak::CodeGenerator& c) {
++    const auto index = operands[1].reg.value - ZYDIS_REGISTER_YMM0;
++    const Xbyak::Xmm lo(index);
++    const Xbyak::Ymm full(index);
++    auto dst = operands[0];
++    if (dst.mem.base == ZYDIS_REGISTER_RIP) {
++        ZydisDecodedInstruction instruction;
++        ZydisDecodedOperand decoded[ZYDIS_MAX_OPERAND_COUNT];
++        const auto status = Common::Decoder::Instance()->decodeInstruction(instruction, decoded,
++                                                                           address);
++        ASSERT(ZYAN_SUCCESS(status));
++        const auto target = reinterpret_cast<uintptr_t>(address) + instruction.length +
++                            dst.mem.disp.value;
++        c.vmovups(ptr[rip + reinterpret_cast<void*>(target)], lo);
++        c.vextractf128(ptr[rip + reinterpret_cast<void*>(target + 16)], full, 1);
++    } else {
++        c.vmovups(ZydisToXbyakMemoryOperand(dst), lo);
++        dst.mem.disp.value += 16;
++        dst.mem.disp.size = 32;
++        c.vextractf128(ZydisToXbyakMemoryOperand(dst), full, 1);
++    }
++    // No extra register, stack, flag, or source-YMM clobbers.
++}
++#endif
++
+ using PatchFilter = bool (*)(const ZydisDecodedOperand*);
+ using InstructionGenerator = void (*)(void*, const ZydisDecodedOperand*, Xbyak::CodeGenerator&);
+ struct PatchInfo {
+@@ -542,6 +595,11 @@ static const std::unordered_map<ZydisMnemonic, std::vector<PatchInfo>> Patches =
+     {ZYDIS_MNEMONIC_MOVNTSS, {{FilterNoSSE4a, ReplaceMOVNTSS, false}}},
+     {ZYDIS_MNEMONIC_MOVNTSD, {{FilterNoSSE4a, ReplaceMOVNTSD, false}}},
+ 
++#if defined(__APPLE__)
++    {ZYDIS_MNEMONIC_VMOVUPS, {{FilterMacAvxStore, GenerateMacSplitAvxStore, true}}},
++    {ZYDIS_MNEMONIC_VMOVUPD, {{FilterMacAvxStore, GenerateMacSplitAvxStore, true}}},
++    {ZYDIS_MNEMONIC_VMOVDQU, {{FilterMacAvxStore, GenerateMacSplitAvxStore, true}}},
++#endif
+ #if !defined(__APPLE__)
+     // FS segment patches
+     // For most of these, Windows needs a trampoline while other platforms do not.
+@@ -566,6 +624,14 @@ struct PatchModule {
+     /// Tracker for patched code locations.
+     std::set<u8*> patched;
+ 
++#if defined(__APPLE__)
++    // A short store cannot hold a rel32 jump. Replace only its own bytes with
++    // UD2 and redirect its SIGILL to the prebuilt trampoline. Never steal bytes
++    // from a following instruction that might be a control-flow entry point.
++    std::map<u8*, const u8*> mac_short_store_trampolines;
++    size_t mac_split_store_count{};
++#endif
++
+     /// Code generator for patching the module.
+     Xbyak::CodeGenerator patch_gen;
+ 
+@@ -627,7 +693,14 @@ static std::pair<bool, u64> TryPatch(u8* code, PatchModule* module) {
+             if (patch_info.filter(operands)) {
+                 auto& patch_gen = module->patch_gen;
+ 
+-                if (needs_trampoline && instruction.length < NearJumpSize) {
++#if defined(__APPLE__)
++                const bool mac_split_store =
++                    patch_info.generator == GenerateMacSplitAvxStore;
++                const bool mac_short_store = mac_split_store && instruction.length < NearJumpSize;
++#else
++                constexpr bool mac_short_store = false;
++#endif
++                if (needs_trampoline && instruction.length < NearJumpSize && !mac_short_store) {
+                     // Trampoline is needed but instruction is too short to patch.
+                     // Return false and length to signal to AOT compilation that this instruction
+                     // should be skipped and handled at runtime.
+@@ -659,8 +732,16 @@ static std::pair<bool, u64> TryPatch(u8* code, PatchModule* module) {
+                         throw;
+                     }
+ 
+-                    // Replace instruction with near jump to the trampoline.
+-                    patch_gen.jmp(trampoline_ptr, Xbyak::CodeGenerator::LabelType::T_NEAR);
++#if defined(__APPLE__)
++                    if (mac_short_store) {
++                        module->mac_short_store_trampolines.emplace(code, trampoline_ptr);
++                        patch_gen.ud2();
++                    } else
++#endif
++                    {
++                        // Replace instruction with near jump to the trampoline.
++                        patch_gen.jmp(trampoline_ptr, Xbyak::CodeGenerator::LabelType::T_NEAR);
++                    }
+                 } else {
+                     patch_info.generator(code, operands, patch_gen);
+                 }
+@@ -676,6 +757,11 @@ static std::pair<bool, u64> TryPatch(u8* code, PatchModule* module) {
+                     patch_gen.nop(instruction.length - patch_size);
+ 
+                     module->patched.insert(code);
++#if defined(__APPLE__)
++                    if (mac_split_store) {
++                        ++module->mac_split_store_count;
++                    }
++#endif
+                     LOG_DEBUG(Core, "Patched instruction '{}' at: {}",
+                               ZydisMnemonicGetString(instruction.mnemonic), fmt::ptr(code));
+                     return std::make_pair(true, instruction.length);
+@@ -917,6 +1003,13 @@ static void TryPatchAot(void* code_address, u64 code_size) {
+     while (code < end) {
+         code += TryPatch(code, module).second;
+     }
++#if defined(__APPLE__)
++    if (MacSplitAvxStoresEnabled()) {
++        LOG_INFO(Core, "[Mac AVX split] module {}: {} stores, {} short-store traps, {} trampoline bytes",
++                 fmt::ptr(module->start), module->mac_split_store_count,
++                 module->mac_short_store_trampolines.size(), module->trampoline_gen.getSize());
++    }
++#endif
+ }
+ 
+ // ============================================================================
+@@ -2135,6 +2228,19 @@ static bool PatchesAccessViolationHandler(void* context, void* /* fault_address
+ 
+ static bool PatchesIllegalInstructionHandler(void* context) {
+     void* code_address = Common::GetRip(context);
++#if defined(__APPLE__)
++    if (MacSplitAvxStoresEnabled()) {
++        if (auto* module = GetContainingModule(code_address)) {
++            std::unique_lock lock{module->mutex};
++            const auto found = module->mac_short_store_trampolines.find(static_cast<u8*>(code_address));
++            if (found != module->mac_short_store_trampolines.end()) {
++                auto* uc = static_cast<ucontext_t*>(context);
++                uc->uc_mcontext->__ss.__rip = reinterpret_cast<uintptr_t>(found->second);
++                return true;
++            }
++        }
++    }
++#endif
+ #if defined(_WIN32)
+     // Windows static guest red-zone protection
+     const bool inspect_short_cpu_patch =
+@@ -2193,7 +2299,11 @@ void RegisterPatchModule(void* module_ptr, u64 module_size, void* trampoline_are
+ }
+ 
+ void PrePatchInstructions(u64 segment_addr, u64 segment_size) {
+-#if !defined(_WIN32) && !defined(__APPLE__)
++#if defined(__APPLE__)
++    if (MacSplitAvxStoresEnabled()) {
++        TryPatchAot(reinterpret_cast<void*>(segment_addr), segment_size);
++    }
++#elif !defined(_WIN32)
+     // Linux and others have an FS segment pointing to valid memory, so continue to do full
+     // ahead-of-time patching for now until a better solution is worked out.
+     if (!Patches.empty()) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index d3ef5b9..24f4881 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1,6 +1,9 @@
+ # SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ 
++# Standalone macOS/Rosetta regression, independent of GoogleTest.
++add_subdirectory(mac_avx_store_probe)
++
+ # Find or download Google Test
+ include(FetchContent)
+     FetchContent_Declare(
+diff --git a/tests/mac_avx_store_probe/CMakeLists.txt b/tests/mac_avx_store_probe/CMakeLists.txt
+new file mode 100644
+index 0000000..43432be
+--- /dev/null
++++ b/tests/mac_avx_store_probe/CMakeLists.txt
+@@ -0,0 +1,18 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++# Also buildable independently, without downloading GoogleTest or building shadPS4.
++cmake_minimum_required(VERSION 3.24)
++if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
++    project(shadps4_mac_avx_store_probe LANGUAGES C)
++    enable_testing()
++endif()
++
++if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
++             (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")))
++    add_executable(shadps4_mac_avx_store_probe probe.c)
++    target_compile_options(shadps4_mac_avx_store_probe PRIVATE -O0 -mavx -Wall -Wextra)
++    add_test(NAME mac_avx_guarded_store_regression COMMAND shadps4_mac_avx_store_probe)
++    set_tests_properties(mac_avx_guarded_store_regression PROPERTIES
++        ENVIRONMENT "PROBE_SWEEP=1" TIMEOUT 600)
++else()
++    message(STATUS "mac_avx_store_probe requires macOS x86_64 (native or Rosetta)")
++endif()
+diff --git a/tests/mac_avx_store_probe/probe.c b/tests/mac_avx_store_probe/probe.c
+new file mode 100644
+index 0000000..876ea69
+--- /dev/null
++++ b/tests/mac_avx_store_probe/probe.c
+@@ -0,0 +1,147 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Regression probe for macOS Rosetta guarded-page store semantics and SIGILL
++// trampoline state preservation. Does not open or modify game files.
++// Each case runs in an isolated child process. This tests the mechanism, not
++// every addressing mode of the production Zydis/Xbyak instruction converter.
++// Default: scalar/split128/trap128 must pass. PROBE_BASELINE_ONLY=1 runs the
++// original AVX negative control, which fails on affected Rosetta versions.
++#include <sys/mman.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include <string.h>
++#include <errno.h>
++#include <sys/ucontext.h>
++static char *region;
++static size_t page_size;
++static volatile sig_atomic_t faults;
++static volatile uintptr_t last_fault, last_rip;
++extern const char probe_site0[], probe_site1[], probe_site2[];
++extern const char probe_tramp0[], probe_tramp1[], probe_tramp2[];
++extern void trap_copy(void *dst, const void *src);
++// UD2 replaces only the original store; the following instruction stays at its
++// original address, so branches to it remain valid. Trampolines do not touch flags.
++__asm__(
++    ".text\n.globl _trap_copy\n_trap_copy:\n"
++    "mov %rdi, %rax\nmov %rsi, %rdi\n"
++    "vmovups 0x30(%rdi), %ymm0\n"
++    ".globl _probe_site0\n_probe_site0: ud2\nnop\nnop\n"
++    "Lresume0: vmovups 0x50(%rdi), %ymm0\nvmovups 0x68(%rdi), %ymm1\n"
++    ".globl _probe_site1\n_probe_site1: ud2\nnop\nnop\nnop\n"
++    "Lresume1:\n.globl _probe_site2\n_probe_site2: ud2\nnop\nnop\nnop\n"
++    "Lresume2: vzeroupper\nret\n"
++    ".globl _probe_tramp0\n_probe_tramp0:\n"
++    "vmovups %xmm0, (%rax)\nvextractf128 $1, %ymm0, 0x10(%rax)\njmp Lresume0\n"
++    ".globl _probe_tramp1\n_probe_tramp1:\n"
++    "vmovups %xmm0, 0x20(%rax)\nvextractf128 $1, %ymm0, 0x30(%rax)\njmp Lresume1\n"
++    ".globl _probe_tramp2\n_probe_tramp2:\n"
++    "vmovups %xmm1, 0x38(%rax)\nvextractf128 $1, %ymm1, 0x48(%rax)\njmp Lresume2\n"
++);
++static void on_fault(int sig, siginfo_t *si, void *context) {
++    ucontext_t *uc = context;
++    if (sig == SIGILL) {
++        uintptr_t pc = uc->uc_mcontext->__ss.__rip;
++        if (pc == (uintptr_t)probe_site0) uc->uc_mcontext->__ss.__rip = (uintptr_t)probe_tramp0;
++        else if (pc == (uintptr_t)probe_site1) uc->uc_mcontext->__ss.__rip = (uintptr_t)probe_tramp1;
++        else if (pc == (uintptr_t)probe_site2) uc->uc_mcontext->__ss.__rip = (uintptr_t)probe_tramp2;
++        else _exit(97);
++        return;
++    }
++    last_fault = (uintptr_t)si->si_addr;
++    last_rip = uc->uc_mcontext->__ss.__rip;
++    ++faults;
++    // Test-only: all mapped data pages become writable, just as the control requires.
++    if (mprotect(region, page_size * 3, PROT_READ | PROT_WRITE)) _exit(91);
++}
++__attribute__((noinline)) static void avx_copy(void *dst, const void *src) {
++    // Same loads/stores and register layout as the captured game instruction block.
++    __asm__ volatile(
++        "vmovups 0x30(%%rdi), %%ymm0\n\t"
++        "vmovups %%ymm0, (%%rax)\n\t"
++        "vmovups 0x50(%%rdi), %%ymm0\n\t"
++        "vmovups 0x68(%%rdi), %%ymm1\n\t"
++        "vmovups %%ymm0, 0x20(%%rax)\n\t"
++        "vmovups %%ymm1, 0x38(%%rax)\n\t"
++        "vzeroupper\n\t"
++        : : "a"(dst), "D"(src) : "ymm0", "ymm1", "memory");
++}
++__attribute__((noinline)) static void split_copy(void *dst, const void *src) {
++    // Keep 256-bit loads and their original ordering. Only split stores into
++    // 128-bit operations; VEXTRACTF128 leaves the source YMM register intact.
++    __asm__ volatile(
++        "vmovups 0x30(%%rdi), %%ymm0\n\t"
++        "vmovups %%xmm0, (%%rax)\n\t"
++        "vextractf128 $1, %%ymm0, 0x10(%%rax)\n\t"
++        "vmovups 0x50(%%rdi), %%ymm0\n\t"
++        "vmovups 0x68(%%rdi), %%ymm1\n\t"
++        "vmovups %%xmm0, 0x20(%%rax)\n\t"
++        "vextractf128 $1, %%ymm0, 0x30(%%rax)\n\t"
++        "vmovups %%xmm1, 0x38(%%rax)\n\t"
++        "vextractf128 $1, %%ymm1, 0x48(%%rax)\n\t"
++        "vzeroupper\n\t"
++        : : "a"(dst), "D"(src) : "ymm0", "ymm1", "memory");
++}
++__attribute__((noinline)) static void scalar_copy(volatile unsigned char *dst, const unsigned char *src) {
++    for (int i = 0; i < 32; ++i) dst[i] = src[0x30 + i];
++    for (int i = 0; i < 32; ++i) dst[32+i] = src[0x50 + i];
++    for (int i = 0; i < 32; ++i) dst[56+i] = src[0x68 + i];
++}
++static int run_case(int vector, int guard, int before_boundary) {
++    page_size = (size_t)getpagesize();
++    region = mmap(NULL, page_size * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (region == MAP_FAILED) return 90;
++    unsigned char src[160], expected[88] = {0};
++    for (int i = 0; i < 160; ++i) src[i] = (unsigned char)(i * 7 + 3);
++    scalar_copy(expected, src);
++    struct sigaction sa = {0}; sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    if (sigaction(SIGBUS, &sa, NULL) || sigaction(SIGSEGV, &sa, NULL) || sigaction(SIGILL, &sa, NULL)) return 92;
++    if (guard && mprotect(region + page_size, page_size, PROT_READ)) return 93;
++    unsigned char *dst = (unsigned char *)region + page_size - before_boundary;
++    if (vector == 3) trap_copy(dst, src);
++    else if (vector == 2) split_copy(dst, src);
++    else if (vector == 1) avx_copy(dst, src);
++    else scalar_copy(dst, src);
++    int same = memcmp(dst, expected, sizeof(expected)) == 0;
++    printf("RESULT mode=%s guard=%d boundary_distance=%d page=%zu faults=%d fault=%p rip=%p bytes_match=%d\n",
++           vector == 3 ? "trap128" : (vector == 2 ? "split128" : (vector ? "avx" : "scalar")), guard, before_boundary, page_size, faults,
++           (void *)last_fault, (void *)last_rip, same);
++    fflush(stdout);
++    return same ? 0 : 94;
++}
++int main(void) {
++    setbuf(stdout, NULL);
++    int distances[96] = {96, 80, 64, 60, 48, 32, 16};
++    unsigned count = 7;
++    if (getenv("PROBE_SWEEP")) {
++        count = 96;
++        for (unsigned i = 0; i < count; ++i) distances[i] = (int)i + 1;
++    }
++    int failures = 0;
++    unsigned cases = 0;
++    const int baseline_only = getenv("PROBE_BASELINE_ONLY") != NULL;
++    for (int vector = 0; vector <= 3; ++vector) {
++        if (baseline_only ? vector != 1 : vector == 1) continue;
++        for (int guard = 0; guard <= 1; ++guard) {
++            for (unsigned j = 0; j < count; ++j) {
++                ++cases;
++                printf("START mode=%s guard=%d distance=%d\n", vector == 3 ? "trap128" : (vector == 2 ? "split128" : (vector ? "avx" : "scalar")), guard, distances[j]);
++                pid_t pid = fork();
++                if (pid == 0) { alarm(5); _exit(run_case(vector, guard, distances[j])); }
++                if (pid < 0) return 95;
++                int status; while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return 96;
++                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
++                    ++failures;
++                    printf("FAILED status=%d signal=%d exit=%d\n", status,
++                           WIFSIGNALED(status) ? WTERMSIG(status) : 0,
++                           WIFEXITED(status) ? WEXITSTATUS(status) : -1);
++                }
++            }
++        }
++    }
++    printf("SUMMARY mode=%s cases=%u failures=%d\n", baseline_only ? "original-avx" : "regression", cases, failures);
++    return failures ? 1 : 0;
++}
