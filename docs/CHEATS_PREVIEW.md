@@ -25,3 +25,27 @@ copied and hash-checked, candidate selected by default. Original app/game/saves 
 User instructions are next to that private data root. Runtime results are not yet accepted.
 Closing the cheat panel does not undo memory changes; restarting the game removes all
 hooks. Preview progress is not automatically copied back to the accepted installation.
+
+## R2: reported freeze and loss of audio
+
+The user reported a frozen scene while cheats were enabled, with audio stopping
+at the same time. The process had exited before inspection, so there is no live
+stack proving the entire incident cause. Do not mark gameplay fixed yet.
+
+A deterministic engineering probe reproduced a real flaw in our previous call
+sequence: POSIX pause and resume both send the same nonqueued SIGVTALRM. Under
+delayed delivery the signals coalesce: writes occur while a guest still runs,
+then that guest sleeps after the supposed resume. The old memory-only tests did
+not cover this layer. R2 uses checked, paired Mach thread_suspend/thread_resume
+under the guest registry mutex; failures before quiescence reject writes, and
+every successful suspend is balanced on all ordinary result paths. Manual
+upstream pause remains separate; changing cheats while manually paused is refused.
+
+Regression: extracted legacy negative control fails both quiescence/progress;
+production passes 250 rapid cycles, six mocked failure/cleanup cases, and 20
+actual executable-code changes observed by a Rosetta worker after resuming.
+These are engineering tests, not a replay of the user's game scene.
+
+R2 replaces only the stopped local preview candidate core; accepted app, original
+saves and preview saves are hash-checked unchanged. New logs record request,
+validation, suspended/resumed counts and transaction outcome for the next report.

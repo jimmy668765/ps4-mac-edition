@@ -11,7 +11,7 @@
     },
     "candidate": {
       "patch": "patches/core-cheats-preview.patch",
-      "patch_sha256": "40ce6cfea44febadd7dcdff340e1264c690d0bda3ce772f30dc0641db0320e8c"
+      "patch_sha256": "478dfa6d28aebbb025637b2c3345c6e2d1bd489be877787dfd78a013fc05207c"
     },
     "source_variant": "stable"
   },

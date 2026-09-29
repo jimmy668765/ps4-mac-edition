@@ -166,6 +166,81 @@ index 0000000..14b3fd2
 +}
 +} // namespace MacModuleCheats
 +#endif
+diff --git a/src/common/mac_thread_barrier.h b/src/common/mac_thread_barrier.h
+new file mode 100644
+index 0000000..2c2d5a1
+--- /dev/null
++++ b/src/common/mac_thread_barrier.h
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Mac edition modification: acknowledged, balanced short-lived guest suspension.
++#pragma once
++#ifdef __APPLE__
++#include <mach/mach.h>
++#include <pthread.h>
++#include <span>
++#include <vector>
++
++namespace MacThreadBarrier {
++using Callback = const char* (*)(void*) noexcept;
++struct Result {
++    const char* error{};
++    size_t suspended{}, resumed{};
++    bool committed{};
++};
++struct MachOps {
++    using Thread = pthread_t;
++    using Port = thread_act_t;
++    bool IsSelf(Thread id) const { return pthread_equal(id, pthread_self()); }
++    Port GetPort(Thread id) const { return pthread_mach_thread_np(id); }
++    bool Valid(Port port) const { return MACH_PORT_VALID(port); }
++    bool Suspend(Port port) const { return thread_suspend(port) == KERN_SUCCESS; }
++    bool Resume(Port port) const { return thread_resume(port) == KERN_SUCCESS; }
++};
++// Caller holds the guest registration mutex throughout, so threads cannot disappear
++// or start guest execution while the snapshot is being suspended. The caller must
++// not itself be a guest. No allocation, logging, clock/library locks or file I/O
++// after the first suspension. The callback is noexcept and must obey the same rule.
++// pthread_mach_thread_np returns borrowed ports; do not deallocate their rights.
++template <typename Ops>
++Result RunWith(Ops& ops, std::span<const typename Ops::Thread> threads,
++               Callback callback, void* context) {
++    Result result;
++    if (threads.empty()) { result.error="No guest threads available"; return result; }
++    std::vector<typename Ops::Port> ports;
++    ports.reserve(threads.size());
++    for (auto id : threads) {
++        if (ops.IsSelf(id)) { result.error="Cannot suspend the calling guest thread"; return result; }
++        const auto port = ops.GetPort(id);
++        if (!ops.Valid(port)) { result.error="Guest thread unavailable; no patch written"; return result; }
++        ports.push_back(port);
++    }
++    for (auto port : ports) {
++        if (!ops.Suspend(port)) {
++            result.error="Guest suspension failed; no patch written";
++            break;
++        }
++        ++result.suspended;
++    }
++    if (!result.error) {
++        result.error=callback(context);
++        result.committed=result.error==nullptr;
++    }
++    // Always balance every successful suspension, including partial-start failure
++    // and rejected original bytes. Never early-return during the resume loop.
++    for (size_t i=result.suspended; i>0; --i) {
++        if (ops.Resume(ports[i-1])) ++result.resumed;
++    }
++    if (result.resumed!=result.suspended)
++        result.error="Guest resume failed; modification state uncertain; restart the game";
++    return result;
++}
++inline Result Run(std::span<const pthread_t> threads, Callback callback, void* context) {
++    MachOps ops;
++    return RunWith(ops,threads,callback,context);
++}
++} // namespace MacThreadBarrier
++#endif
 diff --git a/src/core/cpu_patches.cpp b/src/core/cpu_patches.cpp
 index 7a360c6..72d3e64 100644
 --- a/src/core/cpu_patches.cpp
@@ -360,20 +435,70 @@ index 7a360c6..72d3e64 100644
      // Linux and others have an FS segment pointing to valid memory, so continue to do full
      // ahead-of-time patching for now until a better solution is worked out.
      if (!Patches.empty()) {
+diff --git a/src/core/debug_state.cpp b/src/core/debug_state.cpp
+index 3d6ec64..9745b2f 100644
+--- a/src/core/debug_state.cpp
++++ b/src/core/debug_state.cpp
+@@ -101,6 +101,18 @@ void DebugStateImpl::ResumeGuestThreads() {
+     is_guest_threads_paused = false;
+ }
+ 
++#ifdef __APPLE__
++MacThreadBarrier::Result DebugStateImpl::WithGuestThreadsSuspended(
++    MacThreadBarrier::Callback callback, void* context) {
++    std::unique_lock lock{guest_threads_mutex};
++    // An earlier manual SIGSLEEP pause has no acknowledgement. Do not assume its
++    // state flag proves quiescence; ask the user to resume before patching.
++    if (is_guest_threads_paused)
++        return {.error = "Resume the manually paused game before changing cheats"};
++    return MacThreadBarrier::Run(guest_threads, callback, context);
++}
++#endif
++
+ void DebugStateImpl::RequestFrameDump(s32 count) {
+     ASSERT(!DumpingCurrentFrame());
+     gnm_frame_dump_request_count = count;
+diff --git a/src/core/debug_state.h b/src/core/debug_state.h
+index db1c4a7..83b2312 100644
+--- a/src/core/debug_state.h
++++ b/src/core/debug_state.h
+@@ -11,6 +11,7 @@
+ #include <queue>
+ 
+ #include "common/types.h"
++#include "common/mac_thread_barrier.h"
+ #include "shader_recompiler/runtime_info.h"
+ #include "video_core/amdgpu/regs.h"
+ #include "video_core/renderer_vulkan/vk_common.h"
+@@ -190,6 +191,12 @@ public:
+ 
+     void ResumeGuestThreads();
+ 
++#ifdef __APPLE__
++    // Short patch transactions must not use the asynchronous SIGSLEEP toggle.
++    MacThreadBarrier::Result WithGuestThreadsSuspended(MacThreadBarrier::Callback callback,
++                                                     void* context);
++#endif
++
+     bool IsGuestThreadsPaused() const {
+         return is_guest_threads_paused;
+     }
 diff --git a/src/core/ipc/ipc.cpp b/src/core/ipc/ipc.cpp
-index c29cb93..ba58123 100644
+index c29cb93..faa9b63 100644
 --- a/src/core/ipc/ipc.cpp
 +++ b/src/core/ipc/ipc.cpp
-@@ -9,6 +9,8 @@
+@@ -8,7 +8,10 @@
+ 
  #include <SDL3/SDL.h>
  
++#include "common/logging/log.h"
  #include "common/memory_patcher.h"
 +#include "common/mac_module_cheats.h"
 +#include "common/path_util.h"
  #include "common/thread.h"
  #include "common/types.h"
  #include "core/debug_state.h"
-@@ -81,6 +83,9 @@ void IPC::Init() {
+@@ -81,6 +84,9 @@ void IPC::Init() {
  
      std::cerr << ";#IPC_ENABLED\n";
      std::cerr << ";ENABLE_MEMORY_PATCH\n";
@@ -383,7 +508,7 @@ index c29cb93..ba58123 100644
      std::cerr << ";ENABLE_EMU_CONTROL\n";
      std::cerr << ";#IPC_END\n";
      std::cerr.flush();
-@@ -136,6 +141,33 @@ void IPC::InputLoop() {
+@@ -136,6 +142,40 @@ void IPC::InputLoop() {
                  .patchMask = static_cast<MemoryPatcher::PatchMask>(next_u64()),
                  .maskOffset = static_cast<int>(next_u64()),
              };
@@ -391,21 +516,28 @@ index c29cb93..ba58123 100644
 +            if (entry.offsetStr.starts_with("macmod:")) {
 +                bool success = false;
 +                std::string message;
++                LOG_INFO(Core, "Module cheat request: {} enabled={}", entry.offsetStr,
++                         entry.valueStr == "01");
 +                try {
 +                    if (entry.valueStr != "00" && entry.valueStr != "01")
 +                        throw std::runtime_error("Invalid option state");
 +                    auto plan = MacModuleCheats::Load(
 +                        Common::FS::GetUserPath(Common::FS::PathType::CheatsDir),
 +                        entry.offsetStr, entry.valueStr == "01");
-+                    const bool already_paused = DebugState.IsGuestThreadsPaused();
-+                    if (!already_paused) DebugState.PauseGuestThreads();
-+                    const char* error = MacModuleCheats::Commit(plan);
-+                    if (!already_paused) DebugState.ResumeGuestThreads();
-+                    success = error == nullptr;
-+                    message = error ? error : "Applied checked module-relative transaction";
++                    LOG_INFO(Core, "Module cheat validated: checks={} writes={}; entering thread barrier",
++                             plan.checks.size(), plan.writes.size());
++                    const auto result = DebugState.WithGuestThreadsSuspended(
++                        [](void* context) noexcept {
++                            return MacModuleCheats::Commit(*static_cast<MacModuleCheats::Plan*>(context));
++                        }, &plan);
++                    success = result.error == nullptr;
++                    message = result.error ? result.error : "Applied checked transaction; guest threads resumed";
++                    LOG_INFO(Core, "Module cheat barrier: suspended={} resumed={} committed={} success={}",
++                             result.suspended, result.resumed, result.committed, success);
 +                } catch (const std::exception& e) {
 +                    message = e.what();
 +                }
++                if (!success) LOG_ERROR(Core, "Module cheat failed: {}", message);
 +                for (auto& c : message) if (c == '\n' || c == '\r' || c == '|') c = ' ';
 +                std::cerr << ";MODULE_CHEAT_RESULT|" << entry.offsetStr << "|"
 +                          << (entry.valueStr == "01" ? "1" : "0") << "|"
