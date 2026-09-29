@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -31,14 +32,31 @@ def main():
             exe = app / 'Contents/MacOS/shadPS4QtLauncher'
             check('cold-profile-help-and-clean-exit', exe, ['--help'], 0)
             versions = json.loads((data / 'launcher/versions.json').read_text())
-            assert versions and all(Path(v['path']).is_file() for v in versions)
-            results.append({'case': 'bundled-core-registration', 'passed': True, 'count': len(versions)})
+            assert len(versions) == 1 and versions[0]['codename'] == 'bundled'
+            assert Path(versions[0]['path']).is_file()
+            results.append({'case': 'single-integrated-core-registration', 'passed': True, 'count': len(versions)})
+            # Seed real legacy edition records plus a user-managed external record.
+            registry = data / 'launcher/versions.json'
+            ini = data / 'launcher/qt_ui.ini'
+            old_path = str(app / 'Contents/Resources/runtime/stable/shadps4')
+            registry.write_text(json.dumps([
+                dict(name='内置稳定核心 · v1', codename='stable', path=old_path, date='', type=2),
+                dict(name='候选核心 · 尚未验收', codename='candidate', path=str(app / 'Contents/Resources/runtime/candidate/shadps4'), date='', type=2),
+                dict(name='User external fixture', codename='external', path='/usr/bin/true', date='', type=2)]))
+            text, count = re.subn(r'^versionSelected=.*$', 'versionSelected='+old_path, ini.read_text(), flags=re.M)
+            assert count == 1; ini.write_text(text)
+            check('legacy-core-settings-upgrade', exe, ['--help'], 0)
+            versions = json.loads(registry.read_text())
+            assert {v['codename'] for v in versions} == {'bundled', 'external'}
+            assert '/runtime/bundled/shadps4' in ini.read_text()
+            results.append({'case': 'legacy-entries-removed-external-preserved', 'passed': True})
             moved = base / '中文 空格 (移动)' / 'PS4 Mac Edition.app'
             moved.parent.mkdir()
             subprocess.run(['/usr/bin/ditto', str(app), str(moved)], check=True)
             check('relocated-app-help-and-clean-exit', moved / 'Contents/MacOS/shadPS4QtLauncher', ['--help'], 0)
             versions = json.loads((data / 'launcher/versions.json').read_text())
-            assert all(str(moved) in v['path'] for v in versions)
+            assert all(str(moved) in v['path'] for v in versions if v['codename'] == 'bundled')
+            assert next(v['path'] for v in versions if v['codename'] == 'external') == '/usr/bin/true'
             results.append({'case': 'relocation-repairs-core-paths', 'passed': True})
             invalid = base / 'not-executable'; invalid.write_text('synthetic fixture\n'); invalid.chmod(0o600)
             check('failed-core-has-error-exit-status', exe, ['-e', str(invalid)], 1)

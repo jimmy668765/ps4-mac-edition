@@ -1,0 +1,29 @@
+name: Verify
+on:
+  pull_request:
+  push:
+    branches: [main, 'tars/**']
+permissions:
+  contents: read
+jobs:
+  engineering:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Restore pinned patch targets
+        run: python3 tools/verify_sources.py
+      - name: Tool and native thread regression tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Compile checked module transactions
+        run: |
+          mkdir -p build
+          clang++ -std=c++20 -arch x86_64 -Wno-deprecated-declarations -Ivendor/core/src -Ivendor/core/externals/json/single_include tests/module_cheats.cpp -o build/module-cheats-tests
+          build/module-cheats-tests
+      - name: Source hygiene
+        run: |
+          git diff --check -- . ':!patches/**' ':!vendor/**'
+          python3 -m compileall -q tools

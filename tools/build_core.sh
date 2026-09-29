@@ -8,9 +8,9 @@ trap 's=$?; printf "%s\n" "$s" > "$ROOT/evidence/core-build.exit"' EXIT
 python -m pip install 'cmake==3.31.10' ninja
 # Populate only pinned upstream source dependencies; no system packages.
 git -C "$ROOT/vendor/core" submodule update --init --recursive --jobs 6
-cmake -S "$ROOT/vendor/core" -B "$ROOT/build/core-candidate" -G Ninja \
+cmake -S "$ROOT/vendor/core" -B "$ROOT/build/core" -G Ninja \
   -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
   -DCMAKE_BUILD_TYPE=Release -DENABLE_SYSTEM_VULKAN=ON \
   -DENABLE_DISCORD_RPC=OFF -DENABLE_UPDATER=OFF \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-cmake --build "$ROOT/build/core-candidate" --target shadps4 --parallel 6
+cmake --build "$ROOT/build/core" --target shadps4 --parallel 6

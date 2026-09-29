@@ -27,20 +27,26 @@ def source_files(repository):
 
 def main():
     parser = argparse.ArgumentParser(); parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--metadata-root', type=Path, help='Clean allowlisted Git delivery tree for recipes/docs')
     args = parser.parse_args()
     if args.output.exists(): raise SystemExit('Refusing to overwrite a source archive')
     files = []
     for component in ('core', 'qtlauncher'):
         files.extend(source_files(ROOT / 'vendor' / component))
-    for folder in ('tools', 'tests', 'patches', 'docs'):
-        files.extend(p for p in (ROOT / folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts)
-    files += [ROOT / 'LICENSE', ROOT / 'README.md', ROOT / 'upstream.lock.json']
+    files = [(p.relative_to(ROOT),p) for p in files]
+    if args.metadata_root:
+        metadata = args.metadata_root.resolve()
+        tracked = subprocess.check_output(['git','-C',str(metadata),'ls-files','-z']).decode().split('\0')
+        files += [(Path(name),metadata/name) for name in tracked if name and not name.startswith('vendor/')]
+    else:
+        for folder in ('tools', 'tests', 'patches', 'docs'):
+            files.extend((p.relative_to(ROOT),p) for p in (ROOT / folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts)
+        files += [(Path(name),ROOT/name) for name in ('LICENSE','README.md','upstream.lock.json')]
     files = sorted(set(files))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     manifest = {}
     with tarfile.open(args.output, 'w:gz', compresslevel=1) as archive:
-        for path in files:
-            relative = path.relative_to(ROOT)
+        for relative, path in files:
             if '.git' in relative.parts or path.suffix.lower() in FORBIDDEN or path.name in ('eboot.bin', 'keys.json'):
                 raise RuntimeError(f'Unexpected non-source/private candidate: {relative}')
             if path.is_symlink():
@@ -51,6 +57,7 @@ def main():
                 entry.uname = entry.gname = ''
                 entry.mtime = 0
                 archive.addfile(entry)
+                manifest[str(relative)] = {'symlink': entry.linkname}
                 continue
             data = path.read_bytes()
             # Do not embed the builder's home directory in public-facing prose/scripts.
@@ -64,7 +71,7 @@ def main():
         note = (
             'Local source review package, NOT a complete public-release compliance certification.\n'
             'Check upstream.lock.json for the selected core source variant.\n'
-            'Stable and candidate are different; verify correspondence before distributing binaries.\n'
+            'This unified source variant includes module cheats and the paired Mac thread barrier.\n'
             'vendor/qtlauncher contains the edition changes. Pinned source submodules are included.\n'
             'Qt 6.10.0 SDK and bundled Vulkan/Mesa binary provenance/notices require separate\n'
             'corresponding-source/license closure before public binary distribution.\n'

@@ -1,0 +1,12 @@
+{
+  "core": {
+    "changed_files": 10,
+    "restored_patch_matches_built_source": true,
+    "commit": "5eab6d5fc55d2316ead1e0f95a1799ce4beff7ab"
+  },
+  "qtlauncher": {
+    "changed_files": 18,
+    "restored_patch_matches_built_source": true,
+    "commit": "8e502ca8b574b01ae34345767acae9c4ed79bd54"
+  }
+}

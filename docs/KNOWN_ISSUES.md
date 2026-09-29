@@ -1,19 +1,13 @@
-# Known limits
+# Known issues — 0.1.3
 
-- Actual support evidence is limited to the stated host and exact dual-fingerprint
-  game sample. Compatibility detection is intentionally conservative.
-- In-level checkpoints are not necessarily persistent saves. A changed save file or
-  a successful process exit does not prove completed-level progression survives restart.
-- Managed-import GUI regression used Qt offscreen; desktop drag/drop remains unverified.
-- The cheats window lists local JSON files matching the game's reported version.
-  A mismatched filename is not shown. Renaming cannot make a different binary layout compatible.
-- The inherited cheat loader reads `mods`, but does not apply the tested GoldHEN-style
-  `master` block. High-address entries can also exceed the core's current signed-32-bit
-  `stoi` address parsing. Do not force-enable such files; failure/crash is possible.
-  These are source-inspection findings, not an executed cheat test.
-- APP_VER and VERSION metadata can differ; displayed version alone is not proof of
-  binary compatibility. File addresses and original bytes need separate validation.
-- Some UI wording still refers to upstream repositories as “our repository”. It must
-  be clarified before public publication; upstream resource links should be preserved.
-- Public screenshots, clean-account/machine installation and genuine downloaded-file
-  security behavior are pending. No universal compatibility or support commitment is made.
+- User-observed freezing/audio loss from the earlier cheat build is not yet cleared
+  by a same-scene gameplay retest. The lost-signal mechanism was independently
+  reproduced and fixed; there may be additional game/cheat-specific issues.
+- Arbitrary cheat files/versions are not supported by inference. The local adapter
+  requires a matching module fingerprint and original bytes. Master hooks remain
+  until game exit; closing the panel does not undo them. Restart resets in-memory edits.
+- Public readiness is false: binary path sanitization, dependency/source obligations,
+  clean-machine verification and final human publication approval remain outstanding.
+- No Developer ID/notarization; describe actual macOS warnings rather than bypassing them.
+- Save-file writes and prior gameplay do not establish a complete permanent-progression
+  acceptance test. Other machines, later levels, audio and controllers need bounded tests.

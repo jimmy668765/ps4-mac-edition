@@ -68,9 +68,9 @@ def main():
         profile['mods'].append(adapted)
     assert off_matches == 9 and len(profile['mods']) == 8
     ident = 'ragebound-' + profile['module_sha256'][:16]
-    ui = {'name': '怒之羁绊 · Mac 金手指适配预览', 'id': 'CUSA54473', 'version': '01.00',
+    ui = {'name': '怒之羁绊 · Mac 金手指适配', 'id': 'CUSA54473', 'version': '01.00',
           'source_version': '01.01', 'requires': 'ENABLE_MODULE_CHEATS',
-          'credits': cheat.get('credits', []) + ['Mac 适配预览：先核对内存，再提交修改'],
+          'credits': cheat.get('credits', []) + ['Mac 适配：先核对内存，再提交修改'],
           'mods': [{'name': m['name'], 'type': 'checkbox',
                     'memory': [{'offset': f'macmod:{ident}:{i:x}', 'on': '01', 'off': '00'}]}
                    for i, m in enumerate(profile['mods'])]}
