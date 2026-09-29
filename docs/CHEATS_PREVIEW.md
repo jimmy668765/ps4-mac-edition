@@ -49,3 +49,17 @@ These are engineering tests, not a replay of the user's game scene.
 R2 replaces only the stopped local preview candidate core; accepted app, original
 saves and preview saves are hash-checked unchanged. New logs record request,
 validation, suspended/resumed counts and transaction outcome for the next report.
+
+## Superseding product decision: one application, integrated cheats
+
+The separate desktop preview was an engineering isolation measure, not an approved
+second product. The owner explicitly rejects making users maintain a normal build
+and a cheat build, select different cores to obtain features, or manage divergent
+progress. The upstream cheat feature and these improvements belong in one application.
+
+Target delivery: one app entry point, one primary data root, one accepted bundled
+core by default, one versioned DMG plus its corresponding source. Development builds
+and rollback copies belong under internal artifacts, not a second long-lived desktop
+product. This decision does not claim that the existing installations have already
+been consolidated or that R2 gameplay is accepted. Preserve both sets of saves;
+perform a verified in-place upgrade after acceptance, then retire the test entry.
