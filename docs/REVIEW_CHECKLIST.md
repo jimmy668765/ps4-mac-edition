@@ -1,24 +1,35 @@
-# Private review → public release
+# 0.1.3 review checklist
 
-## Prepared
-- [x] Private GitHub review repository; no public publication authorized.
-- [x] Separate generic 0.1.2 review DMG, stable core only; accepted local installation untouched.
-- [x] Pinned upstream commits, stable/candidate patch distinction and source bootstrap recipe.
-- [x] Complete core/launcher source snapshot with initialized source dependencies.
-- [x] Native CLI lifecycle smoke: 6/6. Python tooling/policy tests: 15/15.
-- [x] Chinese/English README, limitations, contribution guidance and issue template.
+## Engineering
 
-## Not complete — do not mark these as passed
-- [ ] Qt/FFmpeg and Vulkan/KosmicKrisp/Mesa exact provenance, notices and required source delivery.
-- [ ] Fresh rebuild with private compiler paths removed (launcher and stable core currently contain them).
-- [ ] Rebuild instructions verified on a clean environment.
-- [ ] Independent installation, downloaded/quarantined behavior, gameplay and save/relaunch acceptance.
-- [ ] Final public candidate screenshots and UI attribution wording cleanup.
-- [ ] Public naming/artwork review; no upstream or Sony endorsement.
-- [ ] Exact final bytes/content approved by the maintainer for PUBLIC release.
+- [x] One bundled runtime; matching upstream-relative unified source patches.
+- [x] Fresh patch restore and 19 tooling/thread tests locally passed.
+- [x] 12 native module-transaction scenarios locally passed.
+- [x] Eight CLI checks including legacy migration and external-runtime preservation.
+- [x] Generic app is separate from the personalized local installation.
+- [x] Local primary saves and retired preview saves preserved; no game launched by agent.
+- [x] Code self-review: migration ownership predicates, scoped single-core packaging,
+  source-lock/patch restoration and exporter metadata boundary inspected.
+- [x] Independent technical review and re-review: original P1/P2 closed; retained
+  bounded concurrency question disclosed in TECHNICAL_REVIEW.md.
+- [ ] GitHub automatic checks on final PR head (consult actual check status).
+- [ ] User retest of the originally frozen scene on latest app/core.
+- [ ] Merge via PR only after required checks and effect acceptance.
 
-Private review authorization does not authorize changing repository visibility, inviting
-collaborators, making a public Release or an upstream PR. Before going public, replace
-and audit all binaries and review historical assets; do not just flip the visibility setting.
-Developer ID and notarization are optional for the agreed community preview, not a reason
-to silently bypass the remaining requirements or to falsify Gatekeeper results.
+## Rollback
+
+Git baseline: `2b5bed3b2e0939a0a0b45ef27cac39c0e426a026`. Revert an approved merge
+through a new PR; do not force-reset shared main. Locally retain the previous app,
+settings checkpoint and separate save snapshots. Stop the app cooperatively before
+swapping versions. Restore app/settings only by default; never overwrite newer user
+saves blindly. Verify the primary data-root override and save hashes before launch.
+
+## Public delivery (not authorized)
+
+- [ ] Remove embedded compiler home paths from launcher/core.
+- [ ] Close exact Qt/FFmpeg/Vulkan/Mesa license and corresponding-source requirements.
+- [ ] Clean-environment install/download and latest-build gameplay acceptance.
+- [ ] Final branding/materials/source review and explicit public publication approval.
+
+Ad-hoc integrity checks do not imply Developer ID, notarization or Gatekeeper trust.
+No security-setting bypasses. Repository and draft review remain private.

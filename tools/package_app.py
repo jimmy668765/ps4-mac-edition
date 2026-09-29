@@ -33,8 +33,8 @@ def macho_dependencies(report):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--stable-runtime', type=Path, required=True)
-    parser.add_argument('--candidate-binary', type=Path)
+    parser.add_argument('--runtime', type=Path, required=True, help='Graphics runtime seed directory')
+    parser.add_argument('--core-binary', type=Path, required=True, help='The single integrated core')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--dmg', action='store_true')
     parser.add_argument('--channel', choices=('local', 'private-review'), default='local')
@@ -42,8 +42,10 @@ def main():
     output = args.output.resolve()
     if output.suffix != '.app' or output.exists():
         raise SystemExit('Output must be a NEW .app path; existing installations are never overwritten')
-    for name in RUNTIME_FILES:
-        if not (args.stable_runtime / name).is_file():
+    if not args.core_binary.is_file():
+        raise SystemExit('Missing integrated core binary')
+    for name in RUNTIME_FILES[1:]:
+        if not (args.runtime / name).is_file():
             raise SystemExit(f'Missing runtime component: {name}')
     source = ROOT / 'build/launcher/shadPS4QtLauncher.app'
     if not source.is_dir():
@@ -58,23 +60,24 @@ def main():
         with plist_path.open('rb') as f:
             info = plistlib.load(f)
         info.update(CFBundleIdentifier='local.ps4mac.edition', CFBundleName='PS4 Mac Edition',
-                    CFBundleDisplayName='PS4 Mac Edition', CFBundleShortVersionString='0.1.2',
-                    CFBundleVersion='3', LSMinimumSystemVersion='26.0')
+                    CFBundleDisplayName='PS4 Mac Edition', CFBundleShortVersionString='0.1.3',
+                    CFBundleVersion='6', LSMinimumSystemVersion='26.0')
         with plist_path.open('wb') as f:
             plistlib.dump(info, f)
         resources = app / 'Contents/Resources'
-        manifest = {'product': 'PS4 Mac Edition', 'version': '0.1.2-' + args.channel,
+        manifest = {'product': 'PS4 Mac Edition', 'version': '0.1.3-' + args.channel,
+                    'core_source_variant': 'unified', 'gameplay_acceptance_pending': True,
                     'release_ready': False, 'channel': args.channel,
                     'signing': 'ad-hoc; no Developer ID signature or notarization',
                     'launcher_base': 'a2ffd0f38603457d294912a61939e453fbd42de9',
                     'core_base': 'a099dce8c1db4e5915ddfe8fb10f0a404cc0a026',
                     'qt': '6.10.0', 'runtimes': {}}
-        slots = ['stable'] + (['candidate'] if args.candidate_binary else [])
+        slots = ['bundled']
         for slot in slots:
             dest = resources / 'runtime' / slot
             dest.mkdir(parents=True)
             for name in RUNTIME_FILES:
-                source_file = args.candidate_binary if slot == 'candidate' and name == 'shadps4' else args.stable_runtime / name
+                source_file = args.core_binary if name == 'shadps4' else args.runtime / name
                 shutil.copy2(source_file, dest / name)
             icd = dest / 'kosmickrisp_mesa_icd.json'
             data = json.loads(icd.read_text())

@@ -2,25 +2,18 @@
   "core": {
     "url": "https://github.com/shadps4-emu/shadPS4",
     "revision": "a099dce8c1db4e5915ddfe8fb10f0a404cc0a026",
-    "patch": "patches/core-mac-avx-stable.patch",
-    "patch_sha256": "4399a9d75cdd2e011e3e70ef4ab699c388f26bafb94cf3ba4b493045a2f7f36a",
+    "patch": "patches/core-unified.patch",
+    "patch_sha256": "2f80ec05f5f5602b213c20b2bdc3a26aae99d33a8bcda1c2f68655ff4e39c802",
     "source_modified": true,
-    "stable": {
-      "patch": "patches/core-mac-avx-stable.patch",
-      "patch_sha256": "4399a9d75cdd2e011e3e70ef4ab699c388f26bafb94cf3ba4b493045a2f7f36a"
-    },
-    "candidate": {
-      "patch": "patches/core-mac-avx-candidate.patch",
-      "patch_sha256": "c5c9ee9c4e5312c81a4b26cf6d35ce4a9835ffdbdc8f43190f25ce616be8dff2"
-    },
-    "source_variant": "stable"
+    "source_variant": "unified"
   },
   "qtlauncher": {
     "url": "https://github.com/shadps4-emu/shadps4-qtlauncher",
     "revision": "a2ffd0f38603457d294912a61939e453fbd42de9",
     "source_modified": true,
-    "patch": "patches/qtlauncher-mac-edition.patch",
-    "patch_sha256": "f57f1173ebfd637b5d7a644d4ecd6498edd05d4cc8d6a0dc9885b07ec66cc80a"
+    "patch": "patches/qtlauncher-unified.patch",
+    "patch_sha256": "80aa3d6212b87f9b3afde2bd944360f3150ddd0460f9766d59a01189de6b5c0d",
+    "source_variant": "unified"
   },
-  "status": "Private review v0.1.2-review.1; stable-only runtime; NOT approved for public release"
+  "status": "0.1.3 unified source; engineering checks recorded separately; user gameplay acceptance pending; private only"
 }

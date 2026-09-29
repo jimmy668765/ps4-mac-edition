@@ -1,3 +1,9 @@
+# 0.1.3 (private review)
+
+- Unified app/core and existing data-root upgrade; integrated checked module cheats.
+- Paired Mac thread barrier replaces nonqueued signal toggling for patch transactions.
+- Preserve external runtimes and rollback/save data. Actual frozen-scene acceptance pending.
+
 # Changelog
 
 ## v0.1.2-review.1 — private review draft

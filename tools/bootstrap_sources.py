@@ -16,17 +16,12 @@ def run(*args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--core-variant', choices=('stable', 'candidate'), default='stable')
-    args = parser.parse_args()
+    parser.parse_args()
     lock = json.loads((ROOT / 'upstream.lock.json').read_text())
     jobs = []
     for component in ('core', 'qtlauncher'):
         record = lock[component]
         patch_record = record
-        if component == 'core' and args.core_variant == 'candidate':
-            patch_record = record['candidate']
-        elif component == 'core' and 'stable' in record:
-            patch_record = record['stable']
         patch_file = ROOT / patch_record['patch']
         if hashlib.sha256(patch_file.read_bytes()).hexdigest() != patch_record['patch_sha256']:
             raise SystemExit(f'Patch hash mismatch: {component}')

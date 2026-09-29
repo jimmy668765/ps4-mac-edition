@@ -1,7 +1,6 @@
 {
-  "variant": "stable",
-  "cpu_patches_sha256": "93f7f013041ef48b1022b26459ea458992052e07f0ae462bde991797560bd500",
-  "matches_preserved_accepted_stable_source": true,
-  "reconstruction": "reverse stable-to-candidate.patch from current core tree",
-  "binary_bit_reproducibility_claimed": false
+  "core": "unified",
+  "launcher": "unified",
+  "base_revisions_in": "upstream.lock.json",
+  "full_source_archive_required": true
 }

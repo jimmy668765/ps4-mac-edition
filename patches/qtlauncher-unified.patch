@@ -91,8 +91,20 @@ index 59e39b7..b3480e3 100644
  }
  
  std::optional<fs::path> FindGameByID(const fs::path& dir, const std::string& game_id,
+diff --git a/src/common/versions.h b/src/common/versions.h
+index ea07eea..6004b0f 100644
+--- a/src/common/versions.h
++++ b/src/common/versions.h
+@@ -28,6 +28,7 @@ struct Version {
+ 
+ std::vector<Version> GetVersionList(std::filesystem::path const& path = "");
+ 
++void SaveVersionList(std::vector<Version> const& versions, std::filesystem::path const& path = "");
+ void AddNewVersion(Version const& v, std::filesystem::path const& path = "");
+ void RemoveVersion(Version const& v, std::filesystem::path const& path = "");
+ void RemoveVersion(std::string const& v, std::filesystem::path const& path = "");
 diff --git a/src/ipc/ipc_client.cpp b/src/ipc/ipc_client.cpp
-index eb5a143..c3552fb 100644
+index eb5a143..acfa054 100644
 --- a/src/ipc/ipc_client.cpp
 +++ b/src/ipc/ipc_client.cpp
 @@ -7,6 +7,10 @@
@@ -207,7 +219,17 @@ index eb5a143..c3552fb 100644
      int idx;
      while ((idx = buffer.indexOf('\n')) != -1) {
          QByteArray line = buffer.left(idx);
-@@ -203,6 +253,7 @@ void IpcClient::onStderr() {
+@@ -199,10 +249,17 @@ void IpcClient::onStderr() {
+         } else if (s == "ENABLE_MEMORY_PATCH") {
+             supportedCapabilities["memory_patch"] = true;
+             LOG_INFO(IPC, "Feature detected: 'memory_patch'");
++        } else if (s == "ENABLE_MODULE_CHEATS") {
++            supportedCapabilities["module_cheats"] = true;
++        } else if (s.startsWith("MODULE_CHEAT_RESULT|")) {
++            const auto fields = s.split('|');
++            if (fields.size() == 5)
++                emit ModuleCheatResult(fields[1], fields[2] == "1", fields[3] == "1", fields[4]);
+         } else if (s == "ENABLE_EMU_CONTROL") {
              supportedCapabilities["emu_control"] = true;
              LOG_INFO(IPC, "Feature detected: 'emu_control'");
          } else if (s == "#IPC_END") {
@@ -215,7 +237,7 @@ index eb5a143..c3552fb 100644
              for (const auto& [capability, supported] : supportedCapabilities) {
                  if (not supported) {
                      LOG_WARNING(IPC,
-@@ -212,14 +263,17 @@ void IpcClient::onStderr() {
+@@ -212,14 +269,17 @@ void IpcClient::onStderr() {
              }
              LOG_INFO(IPC, "Start emu");
              writeLine("RUN");
@@ -236,7 +258,7 @@ index eb5a143..c3552fb 100644
          }
  
          else if (parsingState == ParsingState::args) {
-@@ -234,6 +288,7 @@ void IpcClient::onStderr() {
+@@ -234,6 +294,7 @@ void IpcClient::onStderr() {
  }
  
  void IpcClient::onStdout() {
@@ -244,7 +266,7 @@ index eb5a143..c3552fb 100644
      QColor color;
      QByteArray data = process->readAllStandardOutput();
      QString dataString = QString::fromUtf8(data);
-@@ -273,7 +328,9 @@ void IpcClient::onStdout() {
+@@ -273,7 +334,9 @@ void IpcClient::onStdout() {
  }
  
  void IpcClient::onProcessClosed() {
@@ -255,7 +277,7 @@ index eb5a143..c3552fb 100644
      if (process) {
          process->disconnect();
          process->deleteLater();
-@@ -281,7 +338,7 @@ void IpcClient::onProcessClosed() {
+@@ -281,7 +344,7 @@ void IpcClient::onProcessClosed() {
      }
      if (pendingRestart) {
          pendingRestart = false;
@@ -265,7 +287,7 @@ index eb5a143..c3552fb 100644
  }
  
 diff --git a/src/ipc/ipc_client.h b/src/ipc/ipc_client.h
-index e4729ab..0e74ddb 100644
+index e4729ab..88817f1 100644
 --- a/src/ipc/ipc_client.h
 +++ b/src/ipc/ipc_client.h
 @@ -8,6 +8,7 @@
@@ -276,15 +298,24 @@ index e4729ab..0e74ddb 100644
  
  #include "common/memory_patcher.h"
  
-@@ -16,6 +17,7 @@ class IpcClient : public QObject {
+@@ -16,6 +17,8 @@ class IpcClient : public QObject {
  
  signals:
      void LogEntrySent(QString entry, QColor textColor);
 +    void LaunchFailed(QString message);
++    void ModuleCheatResult(QString token, bool enabled, bool success, QString detail);
  
  public:
      explicit IpcClient(QObject* parent = nullptr, bool log_to_terminal = false);
-@@ -68,8 +70,11 @@ private:
+@@ -56,6 +59,7 @@ public:
+     std::vector<std::string> parsedArgs;
+     std::unordered_map<std::string, bool> supportedCapabilities{
+         {"memory_patch", false},
++        {"module_cheats", false},
+         {"emu_control", false},
+     };
+ 
+@@ -68,8 +72,11 @@ private:
      QProcess* process = nullptr;
      QByteArray buffer;
      bool pendingRestart = false;
@@ -298,378 +329,6 @@ index e4729ab..0e74ddb 100644
 +    int argsCounter = 0;
      bool m_log_to_terminal;
  };
-diff --git a/src/main.cpp b/src/main.cpp
-index 38958cd..8d23d10 100644
---- a/src/main.cpp
-+++ b/src/main.cpp
-@@ -13,6 +13,11 @@
- #include "core/user_settings.h"
- #include "qt_gui/game_install_dialog.h"
- #include "qt_gui/main_window.h"
-+#ifdef PS4_MAC_EDITION
-+#include <QLockFile>
-+#include <QMessageBox>
-+#include "mac_edition/profile.h"
-+#endif
- #ifdef _WIN32
- #include <windows.h>
- #endif
-@@ -21,7 +26,7 @@
- void customMessageHandler(QtMsgType, const QMessageLogContext&, const QString&) {}
- 
- void StopProgram() {
--    exit(0);
-+    QCoreApplication::quit();
- }
- 
- int main(int argc, char* argv[]) {
-@@ -29,10 +34,24 @@ int main(int argc, char* argv[]) {
-     SetConsoleOutputCP(CP_UTF8);
- #endif
- 
--    // Start default log
--    Common::Log::Setup("shadPS4Launcher.log");
--
-     QApplication a(argc, argv);
-+#ifdef PS4_MAC_EDITION
-+    try {
-+        MacEdition::PrepareDirectories();
-+    } catch (const std::exception& error) {
-+        QMessageBox::critical(nullptr, QStringLiteral("PS4 Mac Edition"),
-+            QStringLiteral("无法创建独立的数据目录，请检查可用空间和文件权限。\n%1").arg(error.what()));
-+        return 1;
-+    }
-+    QLockFile instanceLock(QString::fromStdString((MacEdition::DataRoot() / "launcher.lock").string()));
-+    if (!instanceLock.tryLock(0)) {
-+        QMessageBox::information(nullptr, QStringLiteral("PS4 Mac Edition"),
-+            QStringLiteral("应用已经打开。请使用现有窗口，避免两个实例同时写入存档。"));
-+        return 1;
-+    }
-+#endif
-+    // Start default log after Qt is ready to report data-directory failures.
-+    Common::Log::Setup("shadPS4Launcher.log");
- 
-     QApplication::setDesktopFileName("net.shadps4.qtlauncher");
- 
-@@ -44,6 +63,9 @@ int main(int argc, char* argv[]) {
-     emu_settings->Load();
-     EmulatorSettingsImpl::SetInstance(emu_settings);
-     UserSettings.Load();
-+#ifdef PS4_MAC_EDITION
-+    MacEdition::ConfigureDefaults();
-+#endif
- 
-     Common::Log::Shutdown();
-     // Start configured log
-diff --git a/src/qt_gui/game_info.cpp b/src/qt_gui/game_info.cpp
-index fdee3fb..f862efa 100644
---- a/src/qt_gui/game_info.cpp
-+++ b/src/qt_gui/game_info.cpp
-@@ -28,6 +28,11 @@ void ScanDirectoryRecursively(const QString& dir, QStringList& filePaths, int cu
-     }
- 
-     QDir directory(dir);
-+    if (QFileInfo(directory.filePath("eboot.bin")).isFile() &&
-+        QFileInfo(directory.filePath("sce_sys/param.sfo")).isFile()) {
-+        filePaths.append(directory.absolutePath());
-+        return;
-+    }
- 
- #if WIN32
-     QFileInfo dirInfo(dir);
-@@ -66,7 +71,7 @@ void ScanDirectoryRecursively(const QString& dir, QStringList& filePaths, int cu
-     }
- #endif
- 
--    QFileInfoList entries = directory.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
-+    QFileInfoList entries = directory.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
- 
-     for (const auto& entry : entries) {
-         if (entry.fileName().endsWith("-UPDATE") || entry.fileName().endsWith("-patch")) {
-@@ -113,6 +118,7 @@ void GameInfoClass::GetGameInfo(QWidget* parent) {
-         ScanDirectoryRecursively(installDir, filePaths, 0);
-     }
- 
-+    filePaths.removeDuplicates();
-     m_games = QtConcurrent::mapped(filePaths, [&](const QString& path) {
-                   return readGameInfo(Common::FS::PathFromQString(path));
-               }).results();
-diff --git a/src/qt_gui/gui_settings.h b/src/qt_gui/gui_settings.h
-index 66e2905..be07efb 100644
---- a/src/qt_gui/gui_settings.h
-+++ b/src/qt_gui/gui_settings.h
-@@ -21,7 +21,11 @@ const gui_value gen_checkForUpdates = gui_value(general_settings, "checkForUpdat
- const gui_value gen_showChangeLog = gui_value(general_settings, "showChangeLog", false);
- const gui_value gen_recentFiles =
-     gui_value(main_window, "recentFiles", QVariant::fromValue(QList<QString>()));
-+#ifdef PS4_MAC_EDITION
-+const gui_value gen_guiLanguage = gui_value(general_settings, "guiLanguage", "zh_CN");
-+#else
- const gui_value gen_guiLanguage = gui_value(general_settings, "guiLanguage", "en_US");
-+#endif
- const gui_value gen_elfDirs =
-     gui_value(main_window, "elfDirs", QVariant::fromValue(QList<QString>()));
- const gui_value gen_theme = gui_value(general_settings, "theme", 0);
-@@ -33,7 +37,11 @@ const gui_value gen_homeTab = gui_value(general_settings, "homeTab", "General");
- // main window settings
- const gui_value mw_geometry = gui_value(main_window, "geometry", QByteArray());
- const gui_value mw_showLabelsUnderIcons = gui_value(main_window, "showLabelsUnderIcons", true);
-+#ifdef PS4_MAC_EDITION
-+const gui_value mw_showLog = gui_value(main_window, "showLog", false);
-+#else
- const gui_value mw_showLog = gui_value(main_window, "showLog", true);
-+#endif
- const gui_value mw_dockWidgetSizes =
-     gui_value(main_window, "dockWidgetSizes", QVariant::fromValue(QList<int>()));
- 
-diff --git a/src/qt_gui/main_window.cpp b/src/qt_gui/main_window.cpp
-index e8cec95..a30bf70 100644
---- a/src/qt_gui/main_window.cpp
-+++ b/src/qt_gui/main_window.cpp
-@@ -1,11 +1,18 @@
- // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
- // SPDX-License-Identifier: GPL-2.0-or-later
- 
-+#include <iostream>
- #include <QDockWidget>
- #include <QKeyEvent>
- #include <QPlainTextEdit>
- #include <QProgressDialog>
- #include <QStatusBar>
-+#include <QCloseEvent>
-+#ifdef PS4_MAC_EDITION
-+#include "mac_edition/profile.h"
-+#include "mac_edition/import_dialog.h"
-+#include <QScopedValueRollback>
-+#endif
- 
- #include "about_dialog.h"
- #include "cheats_patches.h"
-@@ -37,6 +44,13 @@ MainWindow::MainWindow(QWidget* parent, bool log_to_terminal)
-     : QMainWindow(parent), ui(new Ui::MainWindow),
-       m_ipc_client(std::make_shared<IpcClient>(nullptr, log_to_terminal)) {
-     ui->setupUi(this);
-+#ifdef PS4_MAC_EDITION
-+    ui->playButton->setAccessibleName(QStringLiteral("开始游戏"));
-+    ui->pauseButton->setAccessibleName(QStringLiteral("暂停或继续游戏"));
-+    ui->stopButton->setAccessibleName(QStringLiteral("停止游戏"));
-+    ui->settingsButton->setAccessibleName(QStringLiteral("设置"));
-+    ui->versionComboBox->setAccessibleName(QStringLiteral("选择模拟器核心"));
-+#endif
-     installEventFilter(this);
-     setAttribute(Qt::WA_DeleteOnClose);
-     m_gui_settings = std::make_shared<gui_settings>();
-@@ -46,6 +60,15 @@ MainWindow::MainWindow(QWidget* parent, bool log_to_terminal)
-     m_ipc_client->gameClosedFunc = [this]() { onGameClosed(); };
-     m_ipc_client->restartEmulatorFunc = [this]() { RestartEmulator(); };
-     m_ipc_client->startGameFunc = [this]() { RunGame(); };
-+    connect(m_ipc_client.get(), &IpcClient::LaunchFailed, this,
-+            [this, log_to_terminal](const QString& message) {
-+        if (log_to_terminal) {
-+            std::cerr << message.toStdString() << std::endl;
-+            QCoreApplication::exit(1);
-+        } else {
-+            QMessageBox::warning(this, tr("启动遇到问题"), message);
-+        }
-+    });
- }
- 
- MainWindow::~MainWindow() {
-@@ -87,7 +110,11 @@ bool MainWindow::Init() {
-         window_title = fmt::format("shadPS4QtLauncher v{} {}/{} {}", Common::g_scm_app_version,
-                                    remote_host, Common::g_scm_branch, Common::g_scm_desc);
-     }
-+#ifdef PS4_MAC_EDITION
-+    setWindowTitle(QStringLiteral("PS4 Mac Edition · 本地测试版 0.1.2"));
-+#else
-     setWindowTitle(QString::fromStdString(window_title));
-+#endif
-     this->show();
-     // load game list
-     LoadGameLists();
-@@ -111,6 +138,9 @@ bool MainWindow::Init() {
-     int numGames = m_game_info->m_games.size();
-     QString statusMessage = tr("Games: ") + QString::number(numGames) + " (" +
-                             QString::number(duration.count()) + "ms)";
-+#ifdef PS4_MAC_EDITION
-+    statusMessage = QStringLiteral("%1 款游戏 · 导入文件夹后双击游玩 · 稳定核心已内置 · 仅已列明样本通过验证").arg(numGames);
-+#endif
-     statusBar->showMessage(statusMessage);
- 
-     return true;
-@@ -235,7 +265,28 @@ void MainWindow::AddUiWidgets() {
- 
-     bool showLabels = ui->toggleLabelsAct->isChecked();
-     ui->toolBar->clear();
--
-+#ifdef PS4_MAC_EDITION
-+    if (!editionImport) {
-+        editionImport = new QAction(QStringLiteral("导入游戏文件夹"), this);
-+        editionImport->setToolTip(QStringLiteral("复制到独立游戏库，逐文件校验后入库；保留原件，不覆盖同编号游戏"));
-+        connect(editionImport, &QAction::triggered, this, [this] { ImportGameDirectory(); });
-+        editionHelp = new QAction(QStringLiteral("使用说明"), this);
-+        connect(editionHelp, &QAction::triggered, this, [this] {
-+            QMessageBox::information(this, QStringLiteral("开始游玩"), QStringLiteral(
-+                "1. 导入完整游戏文件夹：复制到独立游戏库，校验后入库，原件保留。\n"
-+                "2. 保持“内置稳定核心”，双击游戏开始游玩。\n"
-+                "3. 怒之羁绊默认键位：WASD 移动、N 跳跃/确认、V 攻击、Return 暂停。\n\n"
-+                "其他游戏、版本和芯片尚未验证；不提供游戏下载或 PKG 解密。\n"
-+                "导入支持取消；同一 CUSA 编号不覆盖已有副本。完成前不要修改原目录。\n"
-+                "关闭应用前请先正常退出游戏。核心切换不会删除存档。\n\n"
-+                "独立数据目录：%1\n基于 shadPS4 / QtLauncher，非官方发行版。")
-+                .arg(QString::fromStdString(MacEdition::DataRoot().string())));
-+        });
-+    }
-+    ui->toolBar->addAction(editionImport);
-+    ui->toolBar->addAction(editionHelp);
-+    ui->toolBar->addSeparator();
-+#endif
-     ui->toolBar->addWidget(createSpacer(this));
-     ui->toolBar->addWidget(createButtonWithLabel(ui->playButton, tr("Play"), showLabels));
-     ui->toolBar->addWidget(createButtonWithLabel(ui->pauseButton, tr("Pause"), showLabels));
-@@ -1291,6 +1342,71 @@ void MainWindow::SetUiIcons(bool isWhite) {
-     ui->addElfFolderAct->setIcon(RecolorIcon(ui->addElfFolderAct->icon(), isWhite));
- }
- 
-+#ifdef PS4_MAC_EDITION
-+void MainWindow::ImportGameDirectory(QString directory) {
-+    if (editionImportRunning || EmulatorState::GetInstance()->IsGameRunning()) {
-+        QMessageBox::information(this, QStringLiteral("暂不能导入"),
-+            QStringLiteral("请先完成当前导入，或正常退出正在运行的游戏，再导入新游戏。"));
-+        return;
-+    }
-+    if (directory.isEmpty()) {
-+        directory = QFileDialog::getExistingDirectory(this, QStringLiteral("选择已解包的游戏文件夹"), QDir::homePath());
-+    }
-+    if (directory.isEmpty()) return;
-+    QMessageBox confirm(QMessageBox::Question, QStringLiteral("复制到游戏库"),
-+        QStringLiteral("将所选游戏复制到应用的独立游戏库：\n%1\n\n原文件不会移动或删除；同编号游戏不会被覆盖。复制后还会逐文件校验，请勿在导入期间修改源文件。")
-+            .arg(QString::fromStdString((MacEdition::DataRoot() / "Games").string())),
-+        QMessageBox::Yes | QMessageBox::Cancel, this);
-+    confirm.setTextFormat(Qt::PlainText);
-+    confirm.setDefaultButton(QMessageBox::Yes);
-+    if (confirm.exec() != QMessageBox::Yes) return;
-+    QScopedValueRollback<bool> busy(editionImportRunning, true);
-+    MacEdition::ImportDialog dialog({directory, QString::fromStdString(MacEdition::DataRoot().string()), {}}, this);
-+    dialog.exec();
-+    const auto result = dialog.result();
-+    if (!result.success) {
-+        if (result.cancelled) {
-+            if (statusBar) statusBar->showMessage(result.error, 10000);
-+        } else QMessageBox::warning(this, QStringLiteral("游戏未导入"), result.error);
-+        return;
-+    }
-+    if (!result.error.isEmpty())
-+        QMessageBox::warning(this, QStringLiteral("游戏已入库，清理待完成"), result.error);
-+    // Replace only an exact legacy registration; do not unregister a parent containing other games.
-+    const auto source = QFileInfo(directory).canonicalFilePath();
-+    for (const auto& registered : EmulatorSettings.GetGameInstallDirs()) {
-+        if (QFileInfo(QString::fromStdString(registered.string())).canonicalFilePath() == source)
-+            EmulatorSettings.RemoveGameInstallDir(registered);
-+    }
-+    const auto library = MacEdition::DataRoot() / "Games";
-+    EmulatorSettings.RemoveGameInstallDir(library);
-+    EmulatorSettings.AddGameInstallDir(library);
-+    if (!EmulatorSettings.Save()) {
-+        QMessageBox::warning(this, QStringLiteral("副本已入库，配置未保存"),
-+            QStringLiteral("游戏已复制并校验，位于：\n%1\n但游戏库配置未能保存，请检查数据目录权限。没有删除原件。")
-+                .arg(result.destination));
-+    }
-+    LoadGameLists();
-+    if (statusBar) statusBar->showMessage(QStringLiteral("已复制并校验 %1 个文件。使用库内副本，原件仍保留。").arg(result.files), 20000);
-+}
-+
-+void MainWindow::closeEvent(QCloseEvent* event) {
-+    if (editionImportRunning) {
-+        event->ignore();
-+        QMessageBox::information(this, QStringLiteral("正在导入游戏"),
-+            QStringLiteral("请先在导入窗口取消并等待清理完成，再关闭应用。"));
-+        return;
-+    }
-+    if (EmulatorState::GetInstance()->IsGameRunning()) {
-+        event->ignore();
-+        QMessageBox::information(this, QStringLiteral("游戏仍在运行"),
-+            QStringLiteral("请先正常退出游戏，再关闭管理窗口，避免中断存档写入。"));
-+        return;
-+    }
-+    QMainWindow::closeEvent(event);
-+}
-+#endif
-+
- void MainWindow::resizeEvent(QResizeEvent* event) {
-     emit WindowResized(event);
-     QMainWindow::resizeEvent(event);
-@@ -1302,6 +1418,13 @@ void MainWindow::dropEvent(QDropEvent* event) {
-         return;
- 
-     QString filePath = urls.first().toLocalFile();
-+#ifdef PS4_MAC_EDITION
-+    if (QFileInfo(filePath).isDir()) {
-+        event->acceptProposedAction();
-+        ImportGameDirectory(filePath);
-+        return;
-+    }
-+#endif
-     bool isExecutable = false;
- 
- #ifdef Q_OS_WIN
-@@ -1444,7 +1567,19 @@ tr("No emulator version was selected.\nThe Version Manager menu will then open.\
-         return;
-     }
- 
--    QStringList final_args{"--game", QString::fromStdWString(path.wstring())};
-+#ifdef PS4_MAC_EDITION
-+    const QString gamePath = QString::fromStdString(path.string());
-+    const QString problem = MacEdition::Preflight(selectedVersion, gamePath);
-+    if (!problem.isEmpty()) {
-+        QMessageBox::warning(this, QStringLiteral("暂时无法启动"), problem);
-+        return;
-+    }
-+    if (!MacEdition::IsValidatedSample(gamePath) &&
-+        QMessageBox::question(this, QStringLiteral("尚未验证的游戏样本"),
-+            QStringLiteral("这个游戏版本尚未通过本发行版验证，可能无法启动、出现画面或存档问题。是否尝试？\n不会修改原游戏文件。"),
-+            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) return;
-+#endif
-+    QStringList final_args{"--game", QString::fromStdString(path.string())};
- 
-     final_args.append(args);
- 
-diff --git a/src/qt_gui/main_window.h b/src/qt_gui/main_window.h
-index fb0955d..1a46db4 100644
---- a/src/qt_gui/main_window.h
-+++ b/src/qt_gui/main_window.h
-@@ -58,6 +58,12 @@ private Q_SLOTS:
- private:
-     Ui_MainWindow* ui;
-     void AddUiWidgets();
-+#ifdef PS4_MAC_EDITION
-+    void ImportGameDirectory(QString directory = {});
-+    bool editionImportRunning = false;
-+    QAction* editionImport = nullptr;
-+    QAction* editionHelp = nullptr;
-+#endif
-     void UpdateToolbarLabels();
-     void UpdateToolbarButtons();
-     QWidget* createButtonWithLabel(QPushButton* button, const QString& labelText, bool showLabel);
-@@ -111,7 +117,7 @@ private:
-     std::shared_ptr<CompatibilityInfoClass> m_compat_info =
-         std::make_shared<CompatibilityInfoClass>();
- 
--    QTranslator* translator;
-+    QTranslator* translator = nullptr;
-     std::shared_ptr<gui_settings> m_gui_settings;
- 
-     std::filesystem::path last_game_path;
-@@ -128,6 +134,9 @@ protected:
-     void dropEvent(QDropEvent* event) override;
- 
-     void resizeEvent(QResizeEvent* event) override;
-+#ifdef PS4_MAC_EDITION
-+    void closeEvent(QCloseEvent* event) override;
-+#endif
- 
-     std::filesystem::path last_install_dir = "";
-     bool delete_file_on_install = false;
 diff --git a/src/mac_edition/compatibility.h b/src/mac_edition/compatibility.h
 new file mode 100644
 index 0000000..968220d
@@ -1234,10 +893,10 @@ index 0000000..7a67529
 +}
 diff --git a/src/mac_edition/profile.cpp b/src/mac_edition/profile.cpp
 new file mode 100644
-index 0000000..fb1aa6c
+index 0000000..0ed378b
 --- /dev/null
 +++ b/src/mac_edition/profile.cpp
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,130 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "profile.h"
 +#include "compatibility.h"
@@ -1292,27 +951,32 @@ index 0000000..fb1aa6c
 +    }
 +    gui_settings settings;
 +    const QString saved = settings.GetValue(gui::vm_versionSelected).toString();
-+    const auto previous = VersionManager::GetVersionList();
-+    QString replacement;
-+    for (const auto& [slot, label] : {std::pair{"stable", "内置稳定核心 · v1"},
-+                                    std::pair{"candidate", "候选核心 · 尚未验收"}}) {
-+        const QString exe = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(
-+            QString("../Resources/runtime/%1/shadps4").arg(slot));
-+        if (!QFileInfo(exe).isExecutable()) continue;
-+        for (const auto& old : previous) {
-+            if (old.name == label && saved == QString::fromStdString(old.path))
-+                replacement = exe;
-+        }
++    auto versions = VersionManager::GetVersionList();
++    const QString exe = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(
++        "../Resources/runtime/bundled/shadps4");
++    bool select_bundled = saved.isEmpty() || !QFileInfo(saved).isExecutable();
++    // Edition-owned entries only: retain the user's unrelated external runtimes.
++    std::erase_if(versions, [&](const VersionManager::Version& old) {
++        const bool known = (old.codename == "stable" && old.name == "内置稳定核心 · v1") ||
++                           (old.codename == "candidate" && old.name == "候选核心 · 尚未验收") ||
++                           (old.codename == "bundled" && old.name == "内置核心 · 金手指已集成");
++        const auto path = QString::fromStdString(old.path);
++        const bool owned = known && path.contains("/Contents/") &&
++            path.endsWith(QString("/Resources/runtime/%1/shadps4").arg(QString::fromStdString(old.codename)));
++        if (owned && path == saved) select_bundled = true;
++        return owned;
++    });
++    if (QFileInfo(exe).isExecutable()) {
 +        VersionManager::Version version{};
-+        version.name = label;
++        version.name = "内置核心 · 金手指已集成";
 +        version.path = exe.toStdString();
-+        version.codename = slot;
-+        version.date = "2026-09-27";
++        version.codename = "bundled";
++        version.date = "2026-09-29";
 +        version.type = VersionManager::VersionType::Custom;
-+        VersionManager::AddNewVersion(version);
-+        if (saved.isEmpty() && QString(slot) == "stable") replacement = exe;
++        versions.push_back(version);
++        VersionManager::SaveVersionList(versions);
++        if (select_bundled) settings.SetValue(gui::vm_versionSelected, exe);
 +    }
-+    if (!replacement.isEmpty()) settings.SetValue(gui::vm_versionSelected, replacement);
 +    settings.SetValue(gui::gen_checkForUpdates, false);
 +    settings.SetValue(gui::vm_checkOnStartup, false);
 +}
@@ -1325,7 +989,7 @@ index 0000000..fb1aa6c
 +    if (!QFileInfo::exists("/Library/Apple/usr/libexec/oah/libRosettaRuntime"))
 +        return QStringLiteral("需要 Apple Rosetta 才能运行内置核心。请完成系统提供的 Rosetta 安装后再试。");
 +    if (!QFileInfo(executable).isExecutable())
-+        return QStringLiteral("找不到可运行的核心。请重新安装完整应用，或在核心列表切回内置稳定核心。");
++        return QStringLiteral("找不到可运行的核心。请重新安装完整应用，或选择应用自带的内置核心。");
 +    const QDir runtime(QFileInfo(executable).absolutePath());
 +    for (const char* name : {"libvulkan.dylib", "libvulkan_kosmickrisp.dylib", "kosmickrisp_mesa_icd.json"}) {
 +        if (!QFileInfo(runtime.filePath(name)).isReadable())
@@ -1357,10 +1021,10 @@ index 0000000..fb1aa6c
 +
 +QString FailureMessage(int exitCode, const QByteArray& stderrTail) {
 +    if (stderrTail.contains("rosetta error:"))
-+        return QStringLiteral("核心遇到 Rosetta 兼容性错误，未能继续。请切回稳定核心；未知游戏仍需要单独验证。");
++        return QStringLiteral("核心遇到 Rosetta 兼容性错误，未能继续。请保留日志反馈；未知游戏仍需要单独验证。");
 +    if (stderrTail.contains("Library not loaded") || stderrTail.contains("dyld"))
 +        return QStringLiteral("核心未能加载所需组件。请重新安装完整应用，保留现有游戏和存档。");
-+    return QStringLiteral("游戏核心异常退出（代码 %1）。你的游戏和存档没有被删除；可切回稳定核心重试，并查看本地日志。").arg(exitCode);
++    return QStringLiteral("游戏核心异常退出（代码 %1）。你的游戏和存档没有被删除；请保留本地日志反馈。").arg(exitCode);
 +}
 +}
 diff --git a/src/mac_edition/profile.h b/src/mac_edition/profile.h
@@ -1387,3 +1051,448 @@ index 0000000..379b4b8
 +                          const QStringList& args);
 +QString FailureMessage(int exitCode, const QByteArray& stderrTail);
 +}
+diff --git a/src/main.cpp b/src/main.cpp
+index 38958cd..8d23d10 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -13,6 +13,11 @@
+ #include "core/user_settings.h"
+ #include "qt_gui/game_install_dialog.h"
+ #include "qt_gui/main_window.h"
++#ifdef PS4_MAC_EDITION
++#include <QLockFile>
++#include <QMessageBox>
++#include "mac_edition/profile.h"
++#endif
+ #ifdef _WIN32
+ #include <windows.h>
+ #endif
+@@ -21,7 +26,7 @@
+ void customMessageHandler(QtMsgType, const QMessageLogContext&, const QString&) {}
+ 
+ void StopProgram() {
+-    exit(0);
++    QCoreApplication::quit();
+ }
+ 
+ int main(int argc, char* argv[]) {
+@@ -29,10 +34,24 @@ int main(int argc, char* argv[]) {
+     SetConsoleOutputCP(CP_UTF8);
+ #endif
+ 
+-    // Start default log
+-    Common::Log::Setup("shadPS4Launcher.log");
+-
+     QApplication a(argc, argv);
++#ifdef PS4_MAC_EDITION
++    try {
++        MacEdition::PrepareDirectories();
++    } catch (const std::exception& error) {
++        QMessageBox::critical(nullptr, QStringLiteral("PS4 Mac Edition"),
++            QStringLiteral("无法创建独立的数据目录，请检查可用空间和文件权限。\n%1").arg(error.what()));
++        return 1;
++    }
++    QLockFile instanceLock(QString::fromStdString((MacEdition::DataRoot() / "launcher.lock").string()));
++    if (!instanceLock.tryLock(0)) {
++        QMessageBox::information(nullptr, QStringLiteral("PS4 Mac Edition"),
++            QStringLiteral("应用已经打开。请使用现有窗口，避免两个实例同时写入存档。"));
++        return 1;
++    }
++#endif
++    // Start default log after Qt is ready to report data-directory failures.
++    Common::Log::Setup("shadPS4Launcher.log");
+ 
+     QApplication::setDesktopFileName("net.shadps4.qtlauncher");
+ 
+@@ -44,6 +63,9 @@ int main(int argc, char* argv[]) {
+     emu_settings->Load();
+     EmulatorSettingsImpl::SetInstance(emu_settings);
+     UserSettings.Load();
++#ifdef PS4_MAC_EDITION
++    MacEdition::ConfigureDefaults();
++#endif
+ 
+     Common::Log::Shutdown();
+     // Start configured log
+diff --git a/src/qt_gui/cheats_patches.cpp b/src/qt_gui/cheats_patches.cpp
+index ad0c428..376bba2 100644
+--- a/src/qt_gui/cheats_patches.cpp
++++ b/src/qt_gui/cheats_patches.cpp
+@@ -19,6 +19,9 @@
+ #include <QPushButton>
+ #include <QRegularExpression>
+ #include <QSet>
++#include <QSignalBlocker>
++#include <QPointer>
++#include <QTimer>
+ #include <QStringListModel>
+ #include <QTabWidget>
+ #include <QTextStream>
+@@ -43,6 +46,21 @@ CheatsPatches::CheatsPatches(std::shared_ptr<gui_settings> gui_settings,
+     ui->setupUi(this);
+ 
+     setupUI();
++    // Mac edition modification, 2026-09-28: acknowledge checked cheat transactions.
++    connect(m_ipc_client.get(), &IpcClient::ModuleCheatResult, this,
++            [this](const QString& token, bool enabled, bool success, const QString& detail) {
++        for (auto* box : m_cheatCheckBoxes) {
++            const auto cheat = m_cheats.value(box->text());
++            if (cheat.memoryMods.isEmpty() || cheat.memoryMods.front().offset != token) continue;
++            const QSignalBlocker blocker(box);
++            box->setProperty("mac_pending", false);
++            box->setEnabled(true);
++            box->setChecked(success ? enabled : !enabled);
++            box->setToolTip(detail);
++            setWindowTitle(QStringLiteral("作弊码：") + (success ? QStringLiteral("已提交内存修改") : QStringLiteral("未应用")));
++            if (!success) QMessageBox::warning(this, QStringLiteral("金手指未应用"), detail);
++        }
++    });
+     setWindowTitle(tr("Cheats / Patches for ") + m_gameName);
+ }
+ 
+@@ -1143,6 +1161,8 @@ void CheatsPatches::updateNoteTextEdit(const QString& patchName) {
+ bool showErrorMessage = true;
+ void CheatsPatches::uncheckAllCheatCheckBoxes() {
+     for (auto& cheatCheckBox : m_cheatCheckBoxes) {
++        cheatCheckBox->setProperty("mac_pending", false);
++        cheatCheckBox->setEnabled(true);
+         cheatCheckBox->setChecked(false);
+     }
+     showErrorMessage = true;
+@@ -1159,7 +1179,27 @@ void CheatsPatches::applyCheat(const QString& modName, bool enabled) {
+         return;
+     }
+ 
++    if (!EmulatorState::GetInstance()->IsGameRunning()) return;
+     Cheat cheat = m_cheats[modName];
++    if (!cheat.memoryMods.isEmpty() && cheat.memoryMods.front().offset.startsWith("macmod:")) {
++        for (auto* box : m_cheatCheckBoxes) {
++            if (box->text() != modName) continue;
++            if (!m_ipc_client->supportedCapabilities["module_cheats"]) {
++                const QSignalBlocker blocker(box);
++                box->setChecked(!enabled);
++                QMessageBox::warning(this, QStringLiteral("当前核心不支持模块金手指"),
++                                     QStringLiteral("请使用应用自带的内置核心，或更新完整的 PS4 Mac Edition。无需另装金手指版本。"));
++                return;
++            }
++            box->setEnabled(false);
++            box->setProperty("mac_pending", true);
++            QPointer<QCheckBox> pending(box);
++            QTimer::singleShot(8000, this, [pending]() {
++                if (pending && pending->property("mac_pending").toBool())
++                    pending->setToolTip(QStringLiteral("未收到应用结果。请先退出并重启游戏，不要重复点击。"));
++            });
++        }
++    }
+ 
+     for (const MemoryMod& memoryMod : cheat.memoryMods) {
+         QString value = enabled ? memoryMod.on : memoryMod.off;
+diff --git a/src/qt_gui/game_info.cpp b/src/qt_gui/game_info.cpp
+index fdee3fb..f862efa 100644
+--- a/src/qt_gui/game_info.cpp
++++ b/src/qt_gui/game_info.cpp
+@@ -28,6 +28,11 @@ void ScanDirectoryRecursively(const QString& dir, QStringList& filePaths, int cu
+     }
+ 
+     QDir directory(dir);
++    if (QFileInfo(directory.filePath("eboot.bin")).isFile() &&
++        QFileInfo(directory.filePath("sce_sys/param.sfo")).isFile()) {
++        filePaths.append(directory.absolutePath());
++        return;
++    }
+ 
+ #if WIN32
+     QFileInfo dirInfo(dir);
+@@ -66,7 +71,7 @@ void ScanDirectoryRecursively(const QString& dir, QStringList& filePaths, int cu
+     }
+ #endif
+ 
+-    QFileInfoList entries = directory.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
++    QFileInfoList entries = directory.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+ 
+     for (const auto& entry : entries) {
+         if (entry.fileName().endsWith("-UPDATE") || entry.fileName().endsWith("-patch")) {
+@@ -113,6 +118,7 @@ void GameInfoClass::GetGameInfo(QWidget* parent) {
+         ScanDirectoryRecursively(installDir, filePaths, 0);
+     }
+ 
++    filePaths.removeDuplicates();
+     m_games = QtConcurrent::mapped(filePaths, [&](const QString& path) {
+                   return readGameInfo(Common::FS::PathFromQString(path));
+               }).results();
+diff --git a/src/qt_gui/gui_settings.h b/src/qt_gui/gui_settings.h
+index 66e2905..be07efb 100644
+--- a/src/qt_gui/gui_settings.h
++++ b/src/qt_gui/gui_settings.h
+@@ -21,7 +21,11 @@ const gui_value gen_checkForUpdates = gui_value(general_settings, "checkForUpdat
+ const gui_value gen_showChangeLog = gui_value(general_settings, "showChangeLog", false);
+ const gui_value gen_recentFiles =
+     gui_value(main_window, "recentFiles", QVariant::fromValue(QList<QString>()));
++#ifdef PS4_MAC_EDITION
++const gui_value gen_guiLanguage = gui_value(general_settings, "guiLanguage", "zh_CN");
++#else
+ const gui_value gen_guiLanguage = gui_value(general_settings, "guiLanguage", "en_US");
++#endif
+ const gui_value gen_elfDirs =
+     gui_value(main_window, "elfDirs", QVariant::fromValue(QList<QString>()));
+ const gui_value gen_theme = gui_value(general_settings, "theme", 0);
+@@ -33,7 +37,11 @@ const gui_value gen_homeTab = gui_value(general_settings, "homeTab", "General");
+ // main window settings
+ const gui_value mw_geometry = gui_value(main_window, "geometry", QByteArray());
+ const gui_value mw_showLabelsUnderIcons = gui_value(main_window, "showLabelsUnderIcons", true);
++#ifdef PS4_MAC_EDITION
++const gui_value mw_showLog = gui_value(main_window, "showLog", false);
++#else
+ const gui_value mw_showLog = gui_value(main_window, "showLog", true);
++#endif
+ const gui_value mw_dockWidgetSizes =
+     gui_value(main_window, "dockWidgetSizes", QVariant::fromValue(QList<int>()));
+ 
+diff --git a/src/qt_gui/main_window.cpp b/src/qt_gui/main_window.cpp
+index e8cec95..1edba1e 100644
+--- a/src/qt_gui/main_window.cpp
++++ b/src/qt_gui/main_window.cpp
+@@ -1,11 +1,18 @@
+ // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <iostream>
+ #include <QDockWidget>
+ #include <QKeyEvent>
+ #include <QPlainTextEdit>
+ #include <QProgressDialog>
+ #include <QStatusBar>
++#include <QCloseEvent>
++#ifdef PS4_MAC_EDITION
++#include "mac_edition/profile.h"
++#include "mac_edition/import_dialog.h"
++#include <QScopedValueRollback>
++#endif
+ 
+ #include "about_dialog.h"
+ #include "cheats_patches.h"
+@@ -37,6 +44,13 @@ MainWindow::MainWindow(QWidget* parent, bool log_to_terminal)
+     : QMainWindow(parent), ui(new Ui::MainWindow),
+       m_ipc_client(std::make_shared<IpcClient>(nullptr, log_to_terminal)) {
+     ui->setupUi(this);
++#ifdef PS4_MAC_EDITION
++    ui->playButton->setAccessibleName(QStringLiteral("开始游戏"));
++    ui->pauseButton->setAccessibleName(QStringLiteral("暂停或继续游戏"));
++    ui->stopButton->setAccessibleName(QStringLiteral("停止游戏"));
++    ui->settingsButton->setAccessibleName(QStringLiteral("设置"));
++    ui->versionComboBox->setAccessibleName(QStringLiteral("选择模拟器核心"));
++#endif
+     installEventFilter(this);
+     setAttribute(Qt::WA_DeleteOnClose);
+     m_gui_settings = std::make_shared<gui_settings>();
+@@ -46,6 +60,15 @@ MainWindow::MainWindow(QWidget* parent, bool log_to_terminal)
+     m_ipc_client->gameClosedFunc = [this]() { onGameClosed(); };
+     m_ipc_client->restartEmulatorFunc = [this]() { RestartEmulator(); };
+     m_ipc_client->startGameFunc = [this]() { RunGame(); };
++    connect(m_ipc_client.get(), &IpcClient::LaunchFailed, this,
++            [this, log_to_terminal](const QString& message) {
++        if (log_to_terminal) {
++            std::cerr << message.toStdString() << std::endl;
++            QCoreApplication::exit(1);
++        } else {
++            QMessageBox::warning(this, tr("启动遇到问题"), message);
++        }
++    });
+ }
+ 
+ MainWindow::~MainWindow() {
+@@ -87,7 +110,11 @@ bool MainWindow::Init() {
+         window_title = fmt::format("shadPS4QtLauncher v{} {}/{} {}", Common::g_scm_app_version,
+                                    remote_host, Common::g_scm_branch, Common::g_scm_desc);
+     }
++#ifdef PS4_MAC_EDITION
++    setWindowTitle(QStringLiteral("PS4 Mac Edition · 0.1.3"));
++#else
+     setWindowTitle(QString::fromStdString(window_title));
++#endif
+     this->show();
+     // load game list
+     LoadGameLists();
+@@ -111,6 +138,9 @@ bool MainWindow::Init() {
+     int numGames = m_game_info->m_games.size();
+     QString statusMessage = tr("Games: ") + QString::number(numGames) + " (" +
+                             QString::number(duration.count()) + "ms)";
++#ifdef PS4_MAC_EDITION
++    statusMessage = QStringLiteral("%1 款游戏 · 导入文件夹后双击游玩 · 金手指已集成 · 兼容性需逐款验证").arg(numGames);
++#endif
+     statusBar->showMessage(statusMessage);
+ 
+     return true;
+@@ -235,7 +265,28 @@ void MainWindow::AddUiWidgets() {
+ 
+     bool showLabels = ui->toggleLabelsAct->isChecked();
+     ui->toolBar->clear();
+-
++#ifdef PS4_MAC_EDITION
++    if (!editionImport) {
++        editionImport = new QAction(QStringLiteral("导入游戏文件夹"), this);
++        editionImport->setToolTip(QStringLiteral("复制到独立游戏库，逐文件校验后入库；保留原件，不覆盖同编号游戏"));
++        connect(editionImport, &QAction::triggered, this, [this] { ImportGameDirectory(); });
++        editionHelp = new QAction(QStringLiteral("使用说明"), this);
++        connect(editionHelp, &QAction::triggered, this, [this] {
++            QMessageBox::information(this, QStringLiteral("开始游玩"), QStringLiteral(
++                "1. 导入完整游戏文件夹：复制到独立游戏库，校验后入库，原件保留。\n"
++                "2. 双击游戏开始游玩，金手指在游戏右键菜单中。\n"
++                "3. 怒之羁绊默认键位：WASD 移动、N 跳跃/确认、V 攻击、Return 暂停。\n\n"
++                "其他游戏、版本和芯片尚未验证；不提供游戏下载或 PKG 解密。\n"
++                "导入支持取消；同一 CUSA 编号不覆盖已有副本。完成前不要修改原目录。\n"
++                "关闭应用前请先正常退出游戏。核心切换不会删除存档。\n\n"
++                "独立数据目录：%1\n基于 shadPS4 / QtLauncher，非官方发行版。")
++                .arg(QString::fromStdString(MacEdition::DataRoot().string())));
++        });
++    }
++    ui->toolBar->addAction(editionImport);
++    ui->toolBar->addAction(editionHelp);
++    ui->toolBar->addSeparator();
++#endif
+     ui->toolBar->addWidget(createSpacer(this));
+     ui->toolBar->addWidget(createButtonWithLabel(ui->playButton, tr("Play"), showLabels));
+     ui->toolBar->addWidget(createButtonWithLabel(ui->pauseButton, tr("Pause"), showLabels));
+@@ -1291,6 +1342,71 @@ void MainWindow::SetUiIcons(bool isWhite) {
+     ui->addElfFolderAct->setIcon(RecolorIcon(ui->addElfFolderAct->icon(), isWhite));
+ }
+ 
++#ifdef PS4_MAC_EDITION
++void MainWindow::ImportGameDirectory(QString directory) {
++    if (editionImportRunning || EmulatorState::GetInstance()->IsGameRunning()) {
++        QMessageBox::information(this, QStringLiteral("暂不能导入"),
++            QStringLiteral("请先完成当前导入，或正常退出正在运行的游戏，再导入新游戏。"));
++        return;
++    }
++    if (directory.isEmpty()) {
++        directory = QFileDialog::getExistingDirectory(this, QStringLiteral("选择已解包的游戏文件夹"), QDir::homePath());
++    }
++    if (directory.isEmpty()) return;
++    QMessageBox confirm(QMessageBox::Question, QStringLiteral("复制到游戏库"),
++        QStringLiteral("将所选游戏复制到应用的独立游戏库：\n%1\n\n原文件不会移动或删除；同编号游戏不会被覆盖。复制后还会逐文件校验，请勿在导入期间修改源文件。")
++            .arg(QString::fromStdString((MacEdition::DataRoot() / "Games").string())),
++        QMessageBox::Yes | QMessageBox::Cancel, this);
++    confirm.setTextFormat(Qt::PlainText);
++    confirm.setDefaultButton(QMessageBox::Yes);
++    if (confirm.exec() != QMessageBox::Yes) return;
++    QScopedValueRollback<bool> busy(editionImportRunning, true);
++    MacEdition::ImportDialog dialog({directory, QString::fromStdString(MacEdition::DataRoot().string()), {}}, this);
++    dialog.exec();
++    const auto result = dialog.result();
++    if (!result.success) {
++        if (result.cancelled) {
++            if (statusBar) statusBar->showMessage(result.error, 10000);
++        } else QMessageBox::warning(this, QStringLiteral("游戏未导入"), result.error);
++        return;
++    }
++    if (!result.error.isEmpty())
++        QMessageBox::warning(this, QStringLiteral("游戏已入库，清理待完成"), result.error);
++    // Replace only an exact legacy registration; do not unregister a parent containing other games.
++    const auto source = QFileInfo(directory).canonicalFilePath();
++    for (const auto& registered : EmulatorSettings.GetGameInstallDirs()) {
++        if (QFileInfo(QString::fromStdString(registered.string())).canonicalFilePath() == source)
++            EmulatorSettings.RemoveGameInstallDir(registered);
++    }
++    const auto library = MacEdition::DataRoot() / "Games";
++    EmulatorSettings.RemoveGameInstallDir(library);
++    EmulatorSettings.AddGameInstallDir(library);
++    if (!EmulatorSettings.Save()) {
++        QMessageBox::warning(this, QStringLiteral("副本已入库，配置未保存"),
++            QStringLiteral("游戏已复制并校验，位于：\n%1\n但游戏库配置未能保存，请检查数据目录权限。没有删除原件。")
++                .arg(result.destination));
++    }
++    LoadGameLists();
++    if (statusBar) statusBar->showMessage(QStringLiteral("已复制并校验 %1 个文件。使用库内副本，原件仍保留。").arg(result.files), 20000);
++}
++
++void MainWindow::closeEvent(QCloseEvent* event) {
++    if (editionImportRunning) {
++        event->ignore();
++        QMessageBox::information(this, QStringLiteral("正在导入游戏"),
++            QStringLiteral("请先在导入窗口取消并等待清理完成，再关闭应用。"));
++        return;
++    }
++    if (EmulatorState::GetInstance()->IsGameRunning()) {
++        event->ignore();
++        QMessageBox::information(this, QStringLiteral("游戏仍在运行"),
++            QStringLiteral("请先正常退出游戏，再关闭管理窗口，避免中断存档写入。"));
++        return;
++    }
++    QMainWindow::closeEvent(event);
++}
++#endif
++
+ void MainWindow::resizeEvent(QResizeEvent* event) {
+     emit WindowResized(event);
+     QMainWindow::resizeEvent(event);
+@@ -1302,6 +1418,13 @@ void MainWindow::dropEvent(QDropEvent* event) {
+         return;
+ 
+     QString filePath = urls.first().toLocalFile();
++#ifdef PS4_MAC_EDITION
++    if (QFileInfo(filePath).isDir()) {
++        event->acceptProposedAction();
++        ImportGameDirectory(filePath);
++        return;
++    }
++#endif
+     bool isExecutable = false;
+ 
+ #ifdef Q_OS_WIN
+@@ -1444,7 +1567,19 @@ tr("No emulator version was selected.\nThe Version Manager menu will then open.\
+         return;
+     }
+ 
+-    QStringList final_args{"--game", QString::fromStdWString(path.wstring())};
++#ifdef PS4_MAC_EDITION
++    const QString gamePath = QString::fromStdString(path.string());
++    const QString problem = MacEdition::Preflight(selectedVersion, gamePath);
++    if (!problem.isEmpty()) {
++        QMessageBox::warning(this, QStringLiteral("暂时无法启动"), problem);
++        return;
++    }
++    if (!MacEdition::IsValidatedSample(gamePath) &&
++        QMessageBox::question(this, QStringLiteral("尚未验证的游戏样本"),
++            QStringLiteral("这个游戏版本尚未通过本发行版验证，可能无法启动、出现画面或存档问题。是否尝试？\n不会修改原游戏文件。"),
++            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) return;
++#endif
++    QStringList final_args{"--game", QString::fromStdString(path.string())};
+ 
+     final_args.append(args);
+ 
+diff --git a/src/qt_gui/main_window.h b/src/qt_gui/main_window.h
+index fb0955d..1a46db4 100644
+--- a/src/qt_gui/main_window.h
++++ b/src/qt_gui/main_window.h
+@@ -58,6 +58,12 @@ private Q_SLOTS:
+ private:
+     Ui_MainWindow* ui;
+     void AddUiWidgets();
++#ifdef PS4_MAC_EDITION
++    void ImportGameDirectory(QString directory = {});
++    bool editionImportRunning = false;
++    QAction* editionImport = nullptr;
++    QAction* editionHelp = nullptr;
++#endif
+     void UpdateToolbarLabels();
+     void UpdateToolbarButtons();
+     QWidget* createButtonWithLabel(QPushButton* button, const QString& labelText, bool showLabel);
+@@ -111,7 +117,7 @@ private:
+     std::shared_ptr<CompatibilityInfoClass> m_compat_info =
+         std::make_shared<CompatibilityInfoClass>();
+ 
+-    QTranslator* translator;
++    QTranslator* translator = nullptr;
+     std::shared_ptr<gui_settings> m_gui_settings;
+ 
+     std::filesystem::path last_game_path;
+@@ -128,6 +134,9 @@ protected:
+     void dropEvent(QDropEvent* event) override;
+ 
+     void resizeEvent(QResizeEvent* event) override;
++#ifdef PS4_MAC_EDITION
++    void closeEvent(QCloseEvent* event) override;
++#endif
+ 
+     std::filesystem::path last_install_dir = "";
+     bool delete_file_on_install = false;

@@ -1,0 +1,809 @@
+diff --git a/src/common/mac_module_cheats.h b/src/common/mac_module_cheats.h
+new file mode 100644
+index 0000000..14b3fd2
+--- /dev/null
++++ b/src/common/mac_module_cheats.h
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Mac compatibility build: checked module-relative cheat transactions, 2026-09-28.
++#pragma once
++#if defined(__APPLE__)
++#include <CommonCrypto/CommonDigest.h>
++#include <algorithm>
++#include <atomic>
++#include <charconv>
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <stdexcept>
++#include <string>
++#include <vector>
++#include <nlohmann/json.hpp>
++
++namespace MacModuleCheats {
++using Json = nlohmann::json;
++using Bytes = std::vector<unsigned char>;
++struct Range { uint64_t start, size; };
++struct Target {
++    uintptr_t base{};
++    std::string sha256;
++    std::vector<Range> ranges;
++    std::map<std::string, bool> initialized;
++};
++inline std::mutex registry_mutex;
++inline std::map<std::string, std::shared_ptr<Target>> targets;
++inline std::string Lower(std::string s) {
++    for (auto& c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++    return s;
++}
++inline uint64_t Hex(const std::string& s) {
++    uint64_t n{};
++    auto [end, error] = std::from_chars(s.data(), s.data()+s.size(), n, 16);
++    if (s.empty() || error != std::errc{} || end != s.data()+s.size())
++        throw std::runtime_error("Invalid hexadecimal value");
++    return n;
++}
++inline Bytes Decode(const std::string& text) {
++    if (text.empty() || text.size()%2 || text.size()>8192)
++        throw std::runtime_error("Invalid patch bytes");
++    Bytes b;
++    for (size_t i=0;i<text.size();i+=2) b.push_back(static_cast<unsigned char>(Hex(text.substr(i,2))));
++    return b;
++}
++inline std::string Sha256(const std::filesystem::path& path) {
++    std::ifstream f(path, std::ios::binary);
++    if (!f) throw std::runtime_error("Cannot verify module file");
++    CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
++    char buf[65536];
++    while (f.read(buf,sizeof(buf)) || f.gcount()) CC_SHA256_Update(&ctx,buf,static_cast<CC_LONG>(f.gcount()));
++    if (!f.eof()) throw std::runtime_error("Module read failed");
++    unsigned char digest[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_Final(digest,&ctx);
++    const char* chars="0123456789abcdef"; std::string result;
++    for (auto b:digest) { result+=chars[b>>4]; result+=chars[b&15]; }
++    return result;
++}
++inline void Register(const std::string& name, uintptr_t base, const std::filesystem::path& host,
++                     std::vector<Range> ranges) {
++    // Deliberately limited to the module used by this local compatibility experiment.
++    if (Lower(name)!="il2cppuserassemblies.prx") return;
++    auto t=std::make_shared<Target>(); t->base=base; t->sha256=Sha256(host); t->ranges=std::move(ranges);
++    std::scoped_lock lock(registry_mutex); targets[Lower(name)]=std::move(t);
++}
++struct Check { uint64_t rva; Bytes before, alternate; };
++struct Write { uint64_t rva; Bytes after; };
++struct Plan {
++    std::shared_ptr<Target> target;
++    std::vector<Check> checks;
++    std::vector<Write> writes;
++    bool* initialized{};
++    bool initialize{};
++};
++inline void InRange(const Target& t, uint64_t rva, size_t size) {
++    if (!size || rva > UINTPTR_MAX-t.base || size > UINTPTR_MAX-(t.base+rva))
++        throw std::runtime_error("Patch address overflow");
++    for (auto r:t.ranges)
++        if (rva>=r.start && rva-r.start<=r.size && size<=r.size-(rva-r.start)) return;
++    throw std::runtime_error("Patch is outside a mapped game segment");
++}
++inline Plan Prepare(const Json& profile, size_t option, bool enabled,
++                    std::shared_ptr<Target> target, const std::string& identity) {
++    if (profile.at("module_sha256").get<std::string>() != target->sha256)
++        throw std::runtime_error("Game module fingerprint mismatch");
++    const auto& mods=profile.at("mods"); const auto& master=profile.at("master");
++    if (!mods.is_array() || option>=mods.size() || !master.is_array() || master.size()>32)
++        throw std::runtime_error("Invalid cheat profile");
++    Plan plan; plan.target=target;
++    plan.initialized=&target->initialized.try_emplace(identity,false).first->second;
++    plan.initialize=!*plan.initialized;
++    if (plan.initialize) for (const auto& line:master) {
++        auto rva=Hex(line.at("rva")); auto before=Decode(line.at("before")); auto after=Decode(line.at("on"));
++        if (before.size()!=after.size()) throw std::runtime_error("Master size mismatch");
++        InRange(*target,rva,after.size());
++        for (const auto& w:plan.writes)
++            if (rva < w.rva+w.after.size() && w.rva < rva+after.size())
++                throw std::runtime_error("Overlapping master patches");
++        plan.checks.push_back({rva,before,{}}); plan.writes.push_back({rva,after});
++    }
++    const auto& lines=mods[option].at("memory");
++    if (!lines.is_array() || lines.empty() || lines.size()>32) throw std::runtime_error("Invalid option");
++    const size_t master_count=plan.writes.size();
++    for (const auto& line:lines) {
++        auto rva=Hex(line.at("rva")); auto off=Decode(line.at("off")); auto on=Decode(line.at("on"));
++        if (off.size()!=on.size()) throw std::runtime_error("Option size mismatch");
++        InRange(*target,rva,on.size());
++        bool covered=false;
++        for (size_t i=0;i<master_count;i++) {
++            const auto& w=plan.writes[i];
++            if (rva>=w.rva && rva-w.rva<=w.after.size() && off.size()<=w.after.size()-(rva-w.rva)) {
++                if (std::memcmp(w.after.data()+rva-w.rva,off.data(),off.size()))
++                    throw std::runtime_error("Master prerequisite mismatch");
++                covered=true;
++            } else if (rva<w.rva+w.after.size() && w.rva<rva+off.size())
++                throw std::runtime_error("Partial master overlap");
++        }
++        for (size_t i=master_count;i<plan.writes.size();i++) {
++            const auto& w=plan.writes[i];
++            if (rva<w.rva+w.after.size() && w.rva<rva+on.size()) throw std::runtime_error("Overlapping option");
++        }
++        if (!covered) plan.checks.push_back({rva,off,on});
++        plan.writes.push_back({rva,enabled?on:off});
++    }
++    return plan;
++}
++// No allocation or file I/O while guest threads are suspended.
++inline const char* Commit(Plan& plan) noexcept {
++    for (const auto& c:plan.checks) {
++        auto p=reinterpret_cast<const void*>(plan.target->base+c.rva);
++        if (std::memcmp(p,c.before.data(),c.before.size()) &&
++            (c.alternate.empty() || std::memcmp(p,c.alternate.data(),c.alternate.size())))
++            return "Original bytes changed; no patch was written";
++    }
++    for (const auto& w:plan.writes)
++        std::memcpy(reinterpret_cast<void*>(plan.target->base+w.rva),w.after.data(),w.after.size());
++    *plan.initialized=true;
++    return nullptr;
++}
++inline Plan Load(const std::filesystem::path& directory, const std::string& token, bool enabled) {
++    const auto split=token.find(':',7);
++    if (!token.starts_with("macmod:") || split==std::string::npos) throw std::runtime_error("Invalid command");
++    const auto id=token.substr(7,split-7);
++    if (id.empty() || id.size()>64 || id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")!=std::string::npos)
++        throw std::runtime_error("Invalid profile name");
++    const auto path=directory/(id+".profile");
++    if (!std::filesystem::is_regular_file(path) || std::filesystem::is_symlink(path) || std::filesystem::file_size(path)>65536)
++        throw std::runtime_error("Missing or invalid adapter profile");
++    std::ifstream file(path); Json profile=Json::parse(file);
++    std::shared_ptr<Target> t;
++    { std::scoped_lock lock(registry_mutex);
++      auto it=targets.find(Lower(profile.at("module").get<std::string>()));
++      if(it==targets.end()) throw std::runtime_error("Game module not loaded; enter the game first");
++      t=it->second; }
++    return Prepare(profile,Hex(token.substr(split+1)),enabled,t,id+":"+Sha256(path));
++}
++} // namespace MacModuleCheats
++#endif
+diff --git a/src/common/mac_thread_barrier.h b/src/common/mac_thread_barrier.h
+new file mode 100644
+index 0000000..2c2d5a1
+--- /dev/null
++++ b/src/common/mac_thread_barrier.h
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Mac edition modification: acknowledged, balanced short-lived guest suspension.
++#pragma once
++#ifdef __APPLE__
++#include <mach/mach.h>
++#include <pthread.h>
++#include <span>
++#include <vector>
++
++namespace MacThreadBarrier {
++using Callback = const char* (*)(void*) noexcept;
++struct Result {
++    const char* error{};
++    size_t suspended{}, resumed{};
++    bool committed{};
++};
++struct MachOps {
++    using Thread = pthread_t;
++    using Port = thread_act_t;
++    bool IsSelf(Thread id) const { return pthread_equal(id, pthread_self()); }
++    Port GetPort(Thread id) const { return pthread_mach_thread_np(id); }
++    bool Valid(Port port) const { return MACH_PORT_VALID(port); }
++    bool Suspend(Port port) const { return thread_suspend(port) == KERN_SUCCESS; }
++    bool Resume(Port port) const { return thread_resume(port) == KERN_SUCCESS; }
++};
++// Caller holds the guest registration mutex throughout, so threads cannot disappear
++// or start guest execution while the snapshot is being suspended. The caller must
++// not itself be a guest. No allocation, logging, clock/library locks or file I/O
++// after the first suspension. The callback is noexcept and must obey the same rule.
++// pthread_mach_thread_np returns borrowed ports; do not deallocate their rights.
++template <typename Ops>
++Result RunWith(Ops& ops, std::span<const typename Ops::Thread> threads,
++               Callback callback, void* context) {
++    Result result;
++    if (threads.empty()) { result.error="No guest threads available"; return result; }
++    std::vector<typename Ops::Port> ports;
++    ports.reserve(threads.size());
++    for (auto id : threads) {
++        if (ops.IsSelf(id)) { result.error="Cannot suspend the calling guest thread"; return result; }
++        const auto port = ops.GetPort(id);
++        if (!ops.Valid(port)) { result.error="Guest thread unavailable; no patch written"; return result; }
++        ports.push_back(port);
++    }
++    for (auto port : ports) {
++        if (!ops.Suspend(port)) {
++            result.error="Guest suspension failed; no patch written";
++            break;
++        }
++        ++result.suspended;
++    }
++    if (!result.error) {
++        result.error=callback(context);
++        result.committed=result.error==nullptr;
++    }
++    // Always balance every successful suspension, including partial-start failure
++    // and rejected original bytes. Never early-return during the resume loop.
++    for (size_t i=result.suspended; i>0; --i) {
++        if (ops.Resume(ports[i-1])) ++result.resumed;
++    }
++    if (result.resumed!=result.suspended)
++        result.error="Guest resume failed; modification state uncertain; restart the game";
++    return result;
++}
++inline Result Run(std::span<const pthread_t> threads, Callback callback, void* context) {
++    MachOps ops;
++    return RunWith(ops,threads,callback,context);
++}
++} // namespace MacThreadBarrier
++#endif
+diff --git a/src/core/cpu_patches.cpp b/src/core/cpu_patches.cpp
+index 7a360c6..72d3e64 100644
+--- a/src/core/cpu_patches.cpp
++++ b/src/core/cpu_patches.cpp
+@@ -5,6 +5,7 @@
+ #include <atomic>
+ #include <bitset>
+ #include <climits>
++#include <cstdlib>
+ #include <cstring>
+ #include <map>
+ #include <memory>
+@@ -514,6 +515,60 @@ static void ReplaceMOVNTSD(void* address, const ZydisDecodedOperand*, Xbyak::Cod
+     ReplaceMOVNT(address, 0xF2);
+ }
+ 
++#if defined(__APPLE__)
++// Opt-in local experiment. Rosetta can abort instead of forwarding a fault when
++// a 256-bit store crosses writable/read-only pages (GPU memory tracking).
++static bool MacSplitAvxStoresEnabled() {
++    static const bool enabled = [] {
++        const char* value = std::getenv("SHADPS4_MAC_SPLIT_AVX_STORES");
++        return value != nullptr && std::strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++
++static bool FilterMacAvxStore(const ZydisDecodedOperand* operands) {
++    const auto& dst = operands[0];
++    const auto& src = operands[1];
++    const auto is_gpr64 = [](ZydisRegister reg) {
++        return reg >= ZYDIS_REGISTER_RAX && reg <= ZYDIS_REGISTER_R15;
++    };
++    return MacSplitAvxStoresEnabled() && dst.type == ZYDIS_OPERAND_TYPE_MEMORY &&
++           dst.size == 256 && src.type == ZYDIS_OPERAND_TYPE_REGISTER &&
++           src.reg.value >= ZYDIS_REGISTER_YMM0 && src.reg.value <= ZYDIS_REGISTER_YMM15 &&
++           dst.mem.segment != ZYDIS_REGISTER_FS && dst.mem.segment != ZYDIS_REGISTER_GS &&
++           (dst.mem.base == ZYDIS_REGISTER_RIP || dst.mem.disp.size == 0 ||
++            (dst.mem.disp.value >= INT32_MIN && dst.mem.disp.value <= INT32_MAX - 16)) &&
++           (dst.mem.base == ZYDIS_REGISTER_NONE || dst.mem.base == ZYDIS_REGISTER_RIP ||
++            is_gpr64(dst.mem.base)) &&
++           (dst.mem.index == ZYDIS_REGISTER_NONE || is_gpr64(dst.mem.index));
++}
++
++static void GenerateMacSplitAvxStore(void* address, const ZydisDecodedOperand* operands,
++                                     Xbyak::CodeGenerator& c) {
++    const auto index = operands[1].reg.value - ZYDIS_REGISTER_YMM0;
++    const Xbyak::Xmm lo(index);
++    const Xbyak::Ymm full(index);
++    auto dst = operands[0];
++    if (dst.mem.base == ZYDIS_REGISTER_RIP) {
++        ZydisDecodedInstruction instruction;
++        ZydisDecodedOperand decoded[ZYDIS_MAX_OPERAND_COUNT];
++        const auto status = Common::Decoder::Instance()->decodeInstruction(instruction, decoded,
++                                                                           address);
++        ASSERT(ZYAN_SUCCESS(status));
++        const auto target = reinterpret_cast<uintptr_t>(address) + instruction.length +
++                            dst.mem.disp.value;
++        c.vmovups(ptr[rip + reinterpret_cast<void*>(target)], lo);
++        c.vextractf128(ptr[rip + reinterpret_cast<void*>(target + 16)], full, 1);
++    } else {
++        c.vmovups(ZydisToXbyakMemoryOperand(dst), lo);
++        dst.mem.disp.value += 16;
++        dst.mem.disp.size = 32;
++        c.vextractf128(ZydisToXbyakMemoryOperand(dst), full, 1);
++    }
++    // No extra register, stack, flag, or source-YMM clobbers.
++}
++#endif
++
+ using PatchFilter = bool (*)(const ZydisDecodedOperand*);
+ using InstructionGenerator = void (*)(void*, const ZydisDecodedOperand*, Xbyak::CodeGenerator&);
+ struct PatchInfo {
+@@ -542,6 +597,11 @@ static const std::unordered_map<ZydisMnemonic, std::vector<PatchInfo>> Patches =
+     {ZYDIS_MNEMONIC_MOVNTSS, {{FilterNoSSE4a, ReplaceMOVNTSS, false}}},
+     {ZYDIS_MNEMONIC_MOVNTSD, {{FilterNoSSE4a, ReplaceMOVNTSD, false}}},
+ 
++#if defined(__APPLE__)
++    {ZYDIS_MNEMONIC_VMOVUPS, {{FilterMacAvxStore, GenerateMacSplitAvxStore, true}}},
++    {ZYDIS_MNEMONIC_VMOVUPD, {{FilterMacAvxStore, GenerateMacSplitAvxStore, true}}},
++    {ZYDIS_MNEMONIC_VMOVDQU, {{FilterMacAvxStore, GenerateMacSplitAvxStore, true}}},
++#endif
+ #if !defined(__APPLE__)
+     // FS segment patches
+     // For most of these, Windows needs a trampoline while other platforms do not.
+@@ -566,6 +626,14 @@ struct PatchModule {
+     /// Tracker for patched code locations.
+     std::set<u8*> patched;
+ 
++#if defined(__APPLE__)
++    // A short store cannot hold a rel32 jump. Replace only its own bytes with
++    // UD2 and redirect its SIGILL to the prebuilt trampoline. Never steal bytes
++    // from a following instruction that might be a control-flow entry point.
++    std::map<u8*, const u8*> mac_short_store_trampolines;
++    size_t mac_split_store_count{};
++#endif
++
+     /// Code generator for patching the module.
+     Xbyak::CodeGenerator patch_gen;
+ 
+@@ -627,7 +695,14 @@ static std::pair<bool, u64> TryPatch(u8* code, PatchModule* module) {
+             if (patch_info.filter(operands)) {
+                 auto& patch_gen = module->patch_gen;
+ 
+-                if (needs_trampoline && instruction.length < NearJumpSize) {
++#if defined(__APPLE__)
++                const bool mac_split_store =
++                    patch_info.generator == GenerateMacSplitAvxStore;
++                const bool mac_short_store = mac_split_store && instruction.length < NearJumpSize;
++#else
++                constexpr bool mac_short_store = false;
++#endif
++                if (needs_trampoline && instruction.length < NearJumpSize && !mac_short_store) {
+                     // Trampoline is needed but instruction is too short to patch.
+                     // Return false and length to signal to AOT compilation that this instruction
+                     // should be skipped and handled at runtime.
+@@ -659,8 +734,16 @@ static std::pair<bool, u64> TryPatch(u8* code, PatchModule* module) {
+                         throw;
+                     }
+ 
+-                    // Replace instruction with near jump to the trampoline.
+-                    patch_gen.jmp(trampoline_ptr, Xbyak::CodeGenerator::LabelType::T_NEAR);
++#if defined(__APPLE__)
++                    if (mac_short_store) {
++                        module->mac_short_store_trampolines.emplace(code, trampoline_ptr);
++                        patch_gen.ud2();
++                    } else
++#endif
++                    {
++                        // Replace instruction with near jump to the trampoline.
++                        patch_gen.jmp(trampoline_ptr, Xbyak::CodeGenerator::LabelType::T_NEAR);
++                    }
+                 } else {
+                     patch_info.generator(code, operands, patch_gen);
+                 }
+@@ -676,6 +759,11 @@ static std::pair<bool, u64> TryPatch(u8* code, PatchModule* module) {
+                     patch_gen.nop(instruction.length - patch_size);
+ 
+                     module->patched.insert(code);
++#if defined(__APPLE__)
++                    if (mac_split_store) {
++                        ++module->mac_split_store_count;
++                    }
++#endif
+                     LOG_DEBUG(Core, "Patched instruction '{}' at: {}",
+                               ZydisMnemonicGetString(instruction.mnemonic), fmt::ptr(code));
+                     return std::make_pair(true, instruction.length);
+@@ -917,6 +1005,13 @@ static void TryPatchAot(void* code_address, u64 code_size) {
+     while (code < end) {
+         code += TryPatch(code, module).second;
+     }
++#if defined(__APPLE__)
++    if (MacSplitAvxStoresEnabled()) {
++        LOG_INFO(Core, "[Mac AVX split] module {}: {} stores, {} short-store traps, {} trampoline bytes",
++                 fmt::ptr(module->start), module->mac_split_store_count,
++                 module->mac_short_store_trampolines.size(), module->trampoline_gen.getSize());
++    }
++#endif
+ }
+ 
+ // ============================================================================
+@@ -2135,6 +2230,19 @@ static bool PatchesAccessViolationHandler(void* context, void* /* fault_address
+ 
+ static bool PatchesIllegalInstructionHandler(void* context) {
+     void* code_address = Common::GetRip(context);
++#if defined(__APPLE__)
++    if (MacSplitAvxStoresEnabled()) {
++        if (auto* module = GetContainingModule(code_address)) {
++            std::unique_lock lock{module->mutex};
++            const auto found = module->mac_short_store_trampolines.find(static_cast<u8*>(code_address));
++            if (found != module->mac_short_store_trampolines.end()) {
++                auto* uc = static_cast<ucontext_t*>(context);
++                uc->uc_mcontext->__ss.__rip = reinterpret_cast<uintptr_t>(found->second);
++                return true;
++            }
++        }
++    }
++#endif
+ #if defined(_WIN32)
+     // Windows static guest red-zone protection
+     const bool inspect_short_cpu_patch =
+@@ -2193,7 +2301,11 @@ void RegisterPatchModule(void* module_ptr, u64 module_size, void* trampoline_are
+ }
+ 
+ void PrePatchInstructions(u64 segment_addr, u64 segment_size) {
+-#if !defined(_WIN32) && !defined(__APPLE__)
++#if defined(__APPLE__)
++    if (MacSplitAvxStoresEnabled()) {
++        TryPatchAot(reinterpret_cast<void*>(segment_addr), segment_size);
++    }
++#elif !defined(_WIN32)
+     // Linux and others have an FS segment pointing to valid memory, so continue to do full
+     // ahead-of-time patching for now until a better solution is worked out.
+     if (!Patches.empty()) {
+diff --git a/src/core/debug_state.cpp b/src/core/debug_state.cpp
+index 3d6ec64..9745b2f 100644
+--- a/src/core/debug_state.cpp
++++ b/src/core/debug_state.cpp
+@@ -101,6 +101,18 @@ void DebugStateImpl::ResumeGuestThreads() {
+     is_guest_threads_paused = false;
+ }
+ 
++#ifdef __APPLE__
++MacThreadBarrier::Result DebugStateImpl::WithGuestThreadsSuspended(
++    MacThreadBarrier::Callback callback, void* context) {
++    std::unique_lock lock{guest_threads_mutex};
++    // An earlier manual SIGSLEEP pause has no acknowledgement. Do not assume its
++    // state flag proves quiescence; ask the user to resume before patching.
++    if (is_guest_threads_paused)
++        return {.error = "Resume the manually paused game before changing cheats"};
++    return MacThreadBarrier::Run(guest_threads, callback, context);
++}
++#endif
++
+ void DebugStateImpl::RequestFrameDump(s32 count) {
+     ASSERT(!DumpingCurrentFrame());
+     gnm_frame_dump_request_count = count;
+diff --git a/src/core/debug_state.h b/src/core/debug_state.h
+index db1c4a7..83b2312 100644
+--- a/src/core/debug_state.h
++++ b/src/core/debug_state.h
+@@ -11,6 +11,7 @@
+ #include <queue>
+ 
+ #include "common/types.h"
++#include "common/mac_thread_barrier.h"
+ #include "shader_recompiler/runtime_info.h"
+ #include "video_core/amdgpu/regs.h"
+ #include "video_core/renderer_vulkan/vk_common.h"
+@@ -190,6 +191,12 @@ public:
+ 
+     void ResumeGuestThreads();
+ 
++#ifdef __APPLE__
++    // Short patch transactions must not use the asynchronous SIGSLEEP toggle.
++    MacThreadBarrier::Result WithGuestThreadsSuspended(MacThreadBarrier::Callback callback,
++                                                     void* context);
++#endif
++
+     bool IsGuestThreadsPaused() const {
+         return is_guest_threads_paused;
+     }
+diff --git a/src/core/ipc/ipc.cpp b/src/core/ipc/ipc.cpp
+index c29cb93..faa9b63 100644
+--- a/src/core/ipc/ipc.cpp
++++ b/src/core/ipc/ipc.cpp
+@@ -8,7 +8,10 @@
+ 
+ #include <SDL3/SDL.h>
+ 
++#include "common/logging/log.h"
+ #include "common/memory_patcher.h"
++#include "common/mac_module_cheats.h"
++#include "common/path_util.h"
+ #include "common/thread.h"
+ #include "common/types.h"
+ #include "core/debug_state.h"
+@@ -81,6 +84,9 @@ void IPC::Init() {
+ 
+     std::cerr << ";#IPC_ENABLED\n";
+     std::cerr << ";ENABLE_MEMORY_PATCH\n";
++#ifdef __APPLE__
++    std::cerr << ";ENABLE_MODULE_CHEATS\n";
++#endif
+     std::cerr << ";ENABLE_EMU_CONTROL\n";
+     std::cerr << ";#IPC_END\n";
+     std::cerr.flush();
+@@ -136,6 +142,40 @@ void IPC::InputLoop() {
+                 .patchMask = static_cast<MemoryPatcher::PatchMask>(next_u64()),
+                 .maskOffset = static_cast<int>(next_u64()),
+             };
++#ifdef __APPLE__
++            if (entry.offsetStr.starts_with("macmod:")) {
++                bool success = false;
++                std::string message;
++                LOG_INFO(Core, "Module cheat request: {} enabled={}", entry.offsetStr,
++                         entry.valueStr == "01");
++                try {
++                    if (entry.valueStr != "00" && entry.valueStr != "01")
++                        throw std::runtime_error("Invalid option state");
++                    auto plan = MacModuleCheats::Load(
++                        Common::FS::GetUserPath(Common::FS::PathType::CheatsDir),
++                        entry.offsetStr, entry.valueStr == "01");
++                    LOG_INFO(Core, "Module cheat validated: checks={} writes={}; entering thread barrier",
++                             plan.checks.size(), plan.writes.size());
++                    const auto result = DebugState.WithGuestThreadsSuspended(
++                        [](void* context) noexcept {
++                            return MacModuleCheats::Commit(*static_cast<MacModuleCheats::Plan*>(context));
++                        }, &plan);
++                    success = result.error == nullptr;
++                    message = result.error ? result.error : "Applied checked transaction; guest threads resumed";
++                    LOG_INFO(Core, "Module cheat barrier: suspended={} resumed={} committed={} success={}",
++                             result.suspended, result.resumed, result.committed, success);
++                } catch (const std::exception& e) {
++                    message = e.what();
++                }
++                if (!success) LOG_ERROR(Core, "Module cheat failed: {}", message);
++                for (auto& c : message) if (c == '\n' || c == '\r' || c == '|') c = ' ';
++                std::cerr << ";MODULE_CHEAT_RESULT|" << entry.offsetStr << "|"
++                          << (entry.valueStr == "01" ? "1" : "0") << "|"
++                          << (success ? "1" : "0") << "|" << message << "\n";
++                std::cerr.flush();
++                continue;
++            }
++#endif
+             MemoryPatcher::AddPatchToQueue(entry);
+         } else if (cmd == "PAUSE") {
+             DebugState.PauseGuestThreads();
+diff --git a/src/core/libraries/kernel/threads/pthread.cpp b/src/core/libraries/kernel/threads/pthread.cpp
+index ff26d40..9ef6631 100644
+--- a/src/core/libraries/kernel/threads/pthread.cpp
++++ b/src/core/libraries/kernel/threads/pthread.cpp
+@@ -51,6 +51,13 @@ static void ExitThread() {
+         _thread_cleanupspecific();
+     }
+ 
++#ifdef __APPLE__
++    // All guest cleanup, ThreadDtors and TLS callbacks have now finished. Keep
++    // this thread in the patch barrier until here, including explicit exit and
++    // cancellation paths which do not return through RunThread.
++    DebugState.RemoveCurrentThreadFromGuestList();
++#endif
++
+     auto* thread_state = ThrState::Instance();
+     ASSERT(thread_state->active_threads.fetch_sub(1) != 1);
+ 
+@@ -271,8 +278,10 @@ static void* RunThread(void* arg) {
+         (void*)(((size_t)curthread->attr.stackaddr_attr + curthread->attr.stacksize_attr) & (~15));
+     void* ret = _runOnAnotherStack(curthread->arg, (void*)curthread->start_routine, stack);
+ 
+-    /* Remove thread from tracking */
++#ifndef __APPLE__
++    /* Mac deregisters in ExitThread after the last guest callback. */
+     DebugState.RemoveCurrentThreadFromGuestList();
++#endif
+     posix_pthread_exit(ret);
+ #ifdef WIN32
+     return 0;
+diff --git a/src/core/linker.cpp b/src/core/linker.cpp
+index bd1dbd8..09eb55e 100644
+--- a/src/core/linker.cpp
++++ b/src/core/linker.cpp
+@@ -9,6 +9,7 @@
+ #include "common/logging/log.h"
+ #include "common/path_util.h"
+ #include "common/singleton.h"
++#include "common/mac_module_cheats.h"
+ #include "common/string_util.h"
+ #include "common/thread.h"
+ #include "core/aerolib/aerolib.h"
+@@ -246,6 +247,24 @@ s32 Linker::LoadModule(const std::filesystem::path& elf_name, bool is_dynamic) {
+                "Provided file {} is not valid ELF file. This usually indicated a corrupted dump.",
+                elf_name.string());
+ 
++#ifdef __APPLE__
++    // Mac edition modification, 2026-09-28: capture a checked module-relative target.
++    try {
++        if (MacModuleCheats::Lower(module->name) == "il2cppuserassemblies.prx") {
++            auto host = mnt->GetHostPath(as_guest);
++            if (host.empty()) host = elf_name;
++            std::vector<MacModuleCheats::Range> ranges;
++            for (const auto& ph : module->elf.GetProgramHeader()) {
++                if (ph.p_type != PT_LOAD && ph.p_type != PT_SCE_RELRO) continue;
++                const auto size = ph.p_align ? (ph.p_memsz + ph.p_align - 1) & ~(ph.p_align - 1) : ph.p_memsz;
++                ranges.push_back({ph.p_vaddr, size});
++            }
++            MacModuleCheats::Register(module->name, module->GetBaseAddress(), host, std::move(ranges));
++        }
++    } catch (const std::exception& e) {
++        LOG_ERROR(Core_Linker, "Module cheat registration unavailable: {}", e.what());
++    }
++#endif
+     num_static_modules += !is_dynamic;
+     m_modules.emplace_back(std::move(module));
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index d3ef5b9..24f4881 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1,6 +1,9 @@
+ # SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ 
++# Standalone macOS/Rosetta regression, independent of GoogleTest.
++add_subdirectory(mac_avx_store_probe)
++
+ # Find or download Google Test
+ include(FetchContent)
+     FetchContent_Declare(
+diff --git a/tests/mac_avx_store_probe/CMakeLists.txt b/tests/mac_avx_store_probe/CMakeLists.txt
+new file mode 100644
+index 0000000..43432be
+--- /dev/null
++++ b/tests/mac_avx_store_probe/CMakeLists.txt
+@@ -0,0 +1,18 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++# Also buildable independently, without downloading GoogleTest or building shadPS4.
++cmake_minimum_required(VERSION 3.24)
++if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
++    project(shadps4_mac_avx_store_probe LANGUAGES C)
++    enable_testing()
++endif()
++
++if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
++             (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")))
++    add_executable(shadps4_mac_avx_store_probe probe.c)
++    target_compile_options(shadps4_mac_avx_store_probe PRIVATE -O0 -mavx -Wall -Wextra)
++    add_test(NAME mac_avx_guarded_store_regression COMMAND shadps4_mac_avx_store_probe)
++    set_tests_properties(mac_avx_guarded_store_regression PROPERTIES
++        ENVIRONMENT "PROBE_SWEEP=1" TIMEOUT 600)
++else()
++    message(STATUS "mac_avx_store_probe requires macOS x86_64 (native or Rosetta)")
++endif()
+diff --git a/tests/mac_avx_store_probe/probe.c b/tests/mac_avx_store_probe/probe.c
+new file mode 100644
+index 0000000..876ea69
+--- /dev/null
++++ b/tests/mac_avx_store_probe/probe.c
+@@ -0,0 +1,147 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Regression probe for macOS Rosetta guarded-page store semantics and SIGILL
++// trampoline state preservation. Does not open or modify game files.
++// Each case runs in an isolated child process. This tests the mechanism, not
++// every addressing mode of the production Zydis/Xbyak instruction converter.
++// Default: scalar/split128/trap128 must pass. PROBE_BASELINE_ONLY=1 runs the
++// original AVX negative control, which fails on affected Rosetta versions.
++#include <sys/mman.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include <string.h>
++#include <errno.h>
++#include <sys/ucontext.h>
++static char *region;
++static size_t page_size;
++static volatile sig_atomic_t faults;
++static volatile uintptr_t last_fault, last_rip;
++extern const char probe_site0[], probe_site1[], probe_site2[];
++extern const char probe_tramp0[], probe_tramp1[], probe_tramp2[];
++extern void trap_copy(void *dst, const void *src);
++// UD2 replaces only the original store; the following instruction stays at its
++// original address, so branches to it remain valid. Trampolines do not touch flags.
++__asm__(
++    ".text\n.globl _trap_copy\n_trap_copy:\n"
++    "mov %rdi, %rax\nmov %rsi, %rdi\n"
++    "vmovups 0x30(%rdi), %ymm0\n"
++    ".globl _probe_site0\n_probe_site0: ud2\nnop\nnop\n"
++    "Lresume0: vmovups 0x50(%rdi), %ymm0\nvmovups 0x68(%rdi), %ymm1\n"
++    ".globl _probe_site1\n_probe_site1: ud2\nnop\nnop\nnop\n"
++    "Lresume1:\n.globl _probe_site2\n_probe_site2: ud2\nnop\nnop\nnop\n"
++    "Lresume2: vzeroupper\nret\n"
++    ".globl _probe_tramp0\n_probe_tramp0:\n"
++    "vmovups %xmm0, (%rax)\nvextractf128 $1, %ymm0, 0x10(%rax)\njmp Lresume0\n"
++    ".globl _probe_tramp1\n_probe_tramp1:\n"
++    "vmovups %xmm0, 0x20(%rax)\nvextractf128 $1, %ymm0, 0x30(%rax)\njmp Lresume1\n"
++    ".globl _probe_tramp2\n_probe_tramp2:\n"
++    "vmovups %xmm1, 0x38(%rax)\nvextractf128 $1, %ymm1, 0x48(%rax)\njmp Lresume2\n"
++);
++static void on_fault(int sig, siginfo_t *si, void *context) {
++    ucontext_t *uc = context;
++    if (sig == SIGILL) {
++        uintptr_t pc = uc->uc_mcontext->__ss.__rip;
++        if (pc == (uintptr_t)probe_site0) uc->uc_mcontext->__ss.__rip = (uintptr_t)probe_tramp0;
++        else if (pc == (uintptr_t)probe_site1) uc->uc_mcontext->__ss.__rip = (uintptr_t)probe_tramp1;
++        else if (pc == (uintptr_t)probe_site2) uc->uc_mcontext->__ss.__rip = (uintptr_t)probe_tramp2;
++        else _exit(97);
++        return;
++    }
++    last_fault = (uintptr_t)si->si_addr;
++    last_rip = uc->uc_mcontext->__ss.__rip;
++    ++faults;
++    // Test-only: all mapped data pages become writable, just as the control requires.
++    if (mprotect(region, page_size * 3, PROT_READ | PROT_WRITE)) _exit(91);
++}
++__attribute__((noinline)) static void avx_copy(void *dst, const void *src) {
++    // Same loads/stores and register layout as the captured game instruction block.
++    __asm__ volatile(
++        "vmovups 0x30(%%rdi), %%ymm0\n\t"
++        "vmovups %%ymm0, (%%rax)\n\t"
++        "vmovups 0x50(%%rdi), %%ymm0\n\t"
++        "vmovups 0x68(%%rdi), %%ymm1\n\t"
++        "vmovups %%ymm0, 0x20(%%rax)\n\t"
++        "vmovups %%ymm1, 0x38(%%rax)\n\t"
++        "vzeroupper\n\t"
++        : : "a"(dst), "D"(src) : "ymm0", "ymm1", "memory");
++}
++__attribute__((noinline)) static void split_copy(void *dst, const void *src) {
++    // Keep 256-bit loads and their original ordering. Only split stores into
++    // 128-bit operations; VEXTRACTF128 leaves the source YMM register intact.
++    __asm__ volatile(
++        "vmovups 0x30(%%rdi), %%ymm0\n\t"
++        "vmovups %%xmm0, (%%rax)\n\t"
++        "vextractf128 $1, %%ymm0, 0x10(%%rax)\n\t"
++        "vmovups 0x50(%%rdi), %%ymm0\n\t"
++        "vmovups 0x68(%%rdi), %%ymm1\n\t"
++        "vmovups %%xmm0, 0x20(%%rax)\n\t"
++        "vextractf128 $1, %%ymm0, 0x30(%%rax)\n\t"
++        "vmovups %%xmm1, 0x38(%%rax)\n\t"
++        "vextractf128 $1, %%ymm1, 0x48(%%rax)\n\t"
++        "vzeroupper\n\t"
++        : : "a"(dst), "D"(src) : "ymm0", "ymm1", "memory");
++}
++__attribute__((noinline)) static void scalar_copy(volatile unsigned char *dst, const unsigned char *src) {
++    for (int i = 0; i < 32; ++i) dst[i] = src[0x30 + i];
++    for (int i = 0; i < 32; ++i) dst[32+i] = src[0x50 + i];
++    for (int i = 0; i < 32; ++i) dst[56+i] = src[0x68 + i];
++}
++static int run_case(int vector, int guard, int before_boundary) {
++    page_size = (size_t)getpagesize();
++    region = mmap(NULL, page_size * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (region == MAP_FAILED) return 90;
++    unsigned char src[160], expected[88] = {0};
++    for (int i = 0; i < 160; ++i) src[i] = (unsigned char)(i * 7 + 3);
++    scalar_copy(expected, src);
++    struct sigaction sa = {0}; sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    if (sigaction(SIGBUS, &sa, NULL) || sigaction(SIGSEGV, &sa, NULL) || sigaction(SIGILL, &sa, NULL)) return 92;
++    if (guard && mprotect(region + page_size, page_size, PROT_READ)) return 93;
++    unsigned char *dst = (unsigned char *)region + page_size - before_boundary;
++    if (vector == 3) trap_copy(dst, src);
++    else if (vector == 2) split_copy(dst, src);
++    else if (vector == 1) avx_copy(dst, src);
++    else scalar_copy(dst, src);
++    int same = memcmp(dst, expected, sizeof(expected)) == 0;
++    printf("RESULT mode=%s guard=%d boundary_distance=%d page=%zu faults=%d fault=%p rip=%p bytes_match=%d\n",
++           vector == 3 ? "trap128" : (vector == 2 ? "split128" : (vector ? "avx" : "scalar")), guard, before_boundary, page_size, faults,
++           (void *)last_fault, (void *)last_rip, same);
++    fflush(stdout);
++    return same ? 0 : 94;
++}
++int main(void) {
++    setbuf(stdout, NULL);
++    int distances[96] = {96, 80, 64, 60, 48, 32, 16};
++    unsigned count = 7;
++    if (getenv("PROBE_SWEEP")) {
++        count = 96;
++        for (unsigned i = 0; i < count; ++i) distances[i] = (int)i + 1;
++    }
++    int failures = 0;
++    unsigned cases = 0;
++    const int baseline_only = getenv("PROBE_BASELINE_ONLY") != NULL;
++    for (int vector = 0; vector <= 3; ++vector) {
++        if (baseline_only ? vector != 1 : vector == 1) continue;
++        for (int guard = 0; guard <= 1; ++guard) {
++            for (unsigned j = 0; j < count; ++j) {
++                ++cases;
++                printf("START mode=%s guard=%d distance=%d\n", vector == 3 ? "trap128" : (vector == 2 ? "split128" : (vector ? "avx" : "scalar")), guard, distances[j]);
++                pid_t pid = fork();
++                if (pid == 0) { alarm(5); _exit(run_case(vector, guard, distances[j])); }
++                if (pid < 0) return 95;
++                int status; while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return 96;
++                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
++                    ++failures;
++                    printf("FAILED status=%d signal=%d exit=%d\n", status,
++                           WIFSIGNALED(status) ? WTERMSIG(status) : 0,
++                           WIFEXITED(status) ? WEXITSTATUS(status) : -1);
++                }
++            }
++        }
++    }
++    printf("SUMMARY mode=%s cases=%u failures=%d\n", baseline_only ? "original-avx" : "regression", cases, failures);
++    return failures ? 1 : 0;
++}

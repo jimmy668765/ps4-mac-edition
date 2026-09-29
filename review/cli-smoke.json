@@ -5,9 +5,18 @@
     "passed": true
   },
   {
-    "case": "bundled-core-registration",
+    "case": "single-integrated-core-registration",
     "passed": true,
     "count": 1
+  },
+  {
+    "case": "legacy-core-settings-upgrade",
+    "exit_code": 0,
+    "passed": true
+  },
+  {
+    "case": "legacy-entries-removed-external-preserved",
+    "passed": true
   },
   {
     "case": "relocated-app-help-and-clean-exit",
