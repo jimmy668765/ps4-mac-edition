@@ -19,6 +19,15 @@ Mach thread suspension with balanced rollback/resume and refuses manually paused
 state. The suspended callback does no allocation, logging, I/O or registry locking.
 Resume errors remain explicit failures; the feature is not claimed infallible.
 
+Independent review found that upstream deregistered normally returning guest threads
+before exit callbacks, and explicit/cancelled exits could leave stale entries. On Mac,
+deregistration now occurs centrally after cleanup/ThreadDtors/TLS callbacks finish.
+A regression extracts the production exit and registry functions: four exit paths
+and three callback stages, using real pthreads/Mach barriers with synthetic guest and
+host bookkeeping. The old control has three missing callback registrations and three
+stale exited threads; the corrected path has zero of either. It is not a full-emulator
+cancellation or game integration test.
+
 ## Evidence and limits
 
 Local fixtures cover 12 memory-transaction scenarios, 8 enables + 8 disables against

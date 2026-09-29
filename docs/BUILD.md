@@ -5,6 +5,9 @@ This is a build recipe, not a clean-machine or bit-for-bit reproducibility claim
 `python3 tools/bootstrap_sources.py` refuses existing vendor directories, fetches
 pinned upstream revisions and recursive submodules, checks patch SHA-256 and applies
 one unified core/launcher variant. Do not bootstrap over the full source archive.
+`build_core.sh` initializes submodules only in a real core Git checkout. In the full
+Git-less archive it verifies populated dependencies and proceeds to CMake without
+running Git. A control-flow test stubs pip/CMake; it is not a clean-machine build.
 
 Tested local toolchain: Xcode 27.0, macOS 26.5, CMake 3.31.10, Ninja 1.13.2,
 Qt 6.10.0 SDK at `.toolchain/Qt/6.10.0/macos`. Create `.venv` and install the build tools

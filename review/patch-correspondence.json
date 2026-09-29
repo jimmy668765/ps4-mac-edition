@@ -1,8 +1,8 @@
 {
   "core": {
-    "changed_files": 10,
+    "changed_files": 11,
     "restored_patch_matches_built_source": true,
-    "commit": "5eab6d5fc55d2316ead1e0f95a1799ce4beff7ab"
+    "commit": "e8ed1e1b51cfba74073a45f07a7a025b1e2e8acd"
   },
   "qtlauncher": {
     "changed_files": 18,

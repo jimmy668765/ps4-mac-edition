@@ -1,5 +1,9 @@
 # Known issues — 0.1.3
 
+- Static review found a possible registry-lock reentry when frame-dump guest pause
+  collides with SIGUSR2 asynchronous cancellation. Not reproduced and not established
+  as a new regression; see TECHNICAL_REVIEW.md. Signal reentry is not covered by the
+  direct-call lifecycle fixture.
 - User-observed freezing/audio loss from the earlier cheat build is not yet cleared
   by a same-scene gameplay retest. The lost-signal mechanism was independently
   reproduced and fixed; there may be additional game/cheat-specific issues.

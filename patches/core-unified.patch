@@ -549,6 +549,36 @@ index c29cb93..faa9b63 100644
              MemoryPatcher::AddPatchToQueue(entry);
          } else if (cmd == "PAUSE") {
              DebugState.PauseGuestThreads();
+diff --git a/src/core/libraries/kernel/threads/pthread.cpp b/src/core/libraries/kernel/threads/pthread.cpp
+index ff26d40..9ef6631 100644
+--- a/src/core/libraries/kernel/threads/pthread.cpp
++++ b/src/core/libraries/kernel/threads/pthread.cpp
+@@ -51,6 +51,13 @@ static void ExitThread() {
+         _thread_cleanupspecific();
+     }
+ 
++#ifdef __APPLE__
++    // All guest cleanup, ThreadDtors and TLS callbacks have now finished. Keep
++    // this thread in the patch barrier until here, including explicit exit and
++    // cancellation paths which do not return through RunThread.
++    DebugState.RemoveCurrentThreadFromGuestList();
++#endif
++
+     auto* thread_state = ThrState::Instance();
+     ASSERT(thread_state->active_threads.fetch_sub(1) != 1);
+ 
+@@ -271,8 +278,10 @@ static void* RunThread(void* arg) {
+         (void*)(((size_t)curthread->attr.stackaddr_attr + curthread->attr.stacksize_attr) & (~15));
+     void* ret = _runOnAnotherStack(curthread->arg, (void*)curthread->start_routine, stack);
+ 
+-    /* Remove thread from tracking */
++#ifndef __APPLE__
++    /* Mac deregisters in ExitThread after the last guest callback. */
+     DebugState.RemoveCurrentThreadFromGuestList();
++#endif
+     posix_pthread_exit(ret);
+ #ifdef WIN32
+     return 0;
 diff --git a/src/core/linker.cpp b/src/core/linker.cpp
 index bd1dbd8..09eb55e 100644
 --- a/src/core/linker.cpp

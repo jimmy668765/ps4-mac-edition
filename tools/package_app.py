@@ -61,7 +61,7 @@ def main():
             info = plistlib.load(f)
         info.update(CFBundleIdentifier='local.ps4mac.edition', CFBundleName='PS4 Mac Edition',
                     CFBundleDisplayName='PS4 Mac Edition', CFBundleShortVersionString='0.1.3',
-                    CFBundleVersion='5', LSMinimumSystemVersion='26.0')
+                    CFBundleVersion='6', LSMinimumSystemVersion='26.0')
         with plist_path.open('wb') as f:
             plistlib.dump(info, f)
         resources = app / 'Contents/Resources'

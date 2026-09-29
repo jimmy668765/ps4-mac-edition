@@ -3,14 +3,15 @@
 ## Engineering
 
 - [x] One bundled runtime; matching upstream-relative unified source patches.
-- [x] Fresh patch restore and 16 tooling/thread tests locally passed.
+- [x] Fresh patch restore and 19 tooling/thread tests locally passed.
 - [x] 12 native module-transaction scenarios locally passed.
 - [x] Eight CLI checks including legacy migration and external-runtime preservation.
 - [x] Generic app is separate from the personalized local installation.
 - [x] Local primary saves and retired preview saves preserved; no game launched by agent.
 - [x] Code self-review: migration ownership predicates, scoped single-core packaging,
   source-lock/patch restoration and exporter metadata boundary inspected.
-- [ ] Independent technical review of final PR.
+- [x] Independent technical review and re-review: original P1/P2 closed; retained
+  bounded concurrency question disclosed in TECHNICAL_REVIEW.md.
 - [ ] GitHub automatic checks on final PR head (consult actual check status).
 - [ ] User retest of the originally frozen scene on latest app/core.
 - [ ] Merge via PR only after required checks and effect acceptance.

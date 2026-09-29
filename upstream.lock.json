@@ -3,7 +3,7 @@
     "url": "https://github.com/shadps4-emu/shadPS4",
     "revision": "a099dce8c1db4e5915ddfe8fb10f0a404cc0a026",
     "patch": "patches/core-unified.patch",
-    "patch_sha256": "478dfa6d28aebbb025637b2c3345c6e2d1bd489be877787dfd78a013fc05207c",
+    "patch_sha256": "2f80ec05f5f5602b213c20b2bdc3a26aae99d33a8bcda1c2f68655ff4e39c802",
     "source_modified": true,
     "source_variant": "unified"
   },

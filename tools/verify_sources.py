@@ -8,7 +8,8 @@ def main():
     lock=json.loads((ROOT/'upstream.lock.json').read_text())
     for component in ('core','qtlauncher'):
         record=lock[component];patch=ROOT/record['patch'];target=ROOT/'vendor'/component
-        assert hashlib.sha256(patch.read_bytes()).hexdigest()==record['patch_sha256']
+        if hashlib.sha256(patch.read_bytes()).hexdigest() != record['patch_sha256']:
+            raise SystemExit(f'Patch hash mismatch: {component}')
         if target.exists(): raise SystemExit(f'Refusing existing source directory: {target}')
         target.mkdir(parents=True)
         def run(*args): subprocess.run(['git','-C',str(target),*args],check=True)
